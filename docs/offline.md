@@ -60,7 +60,10 @@ deduplicates them.
 
 There is no `shutdown` on a page the visitor is closing, so the web SDK hooks
 `pagehide` and the tab-hidden visibility change instead. On that signal it always
-persists whatever is still in memory, so the next visit ships it.
+persists whatever is still in memory, so the next visit ships it. A storage write that
+starts while the page closes may never finish. So on `pagehide` the SDK also writes the
+page's last batches to `localStorage`, and the next page of your origin moves them into
+the queue.
 
 It also tries to send those batches immediately, but only when both of these hold:
 
@@ -71,16 +74,19 @@ It also tries to send those batches immediately, but only when both of these hol
   rejected.
 
 When either fails, the exit path persists only and the next visit registers and then
-ships everything in order. Nothing is deleted on the exit send's account: the stored
-copies stay and the next visit resends them, and the backend deduplicates the pair.
-Batches go out strictly in order, and only the last one uses the browser's keep-alive
-channel - the only request shape that survives page teardown.
+ships everything in order. When the exit send does run, the stored copies stay in the
+queue, and the next visit resends them; the backend deduplicates the pair. Batches go
+out strictly in order, and only the last one uses the browser's keep-alive channel - the
+only request shape that survives page teardown. The resend waits until 15 seconds after
+the exit send, and nothing else ships meanwhile. So the two copies never reach the
+backend at the same moment. A page that was only hidden is still alive and reads the
+backend's answer. On a success it deletes the stored copy, so that batch is sent once.
 
 ## Clean shutdown
 
 If you stop the SDK explicitly, `shutdown` flushes anything still in memory to disk
-first, so it ships on the next launch. (On the Node relay there is nothing to flush:
-every batch is already on disk once `reportUserBatch` resolves.)
+first, so it ships on the next launch. (On the Node relay this is every user's queue of
+events still waiting for its idle window.)
 
 ```typescript
 await Keewano.shutdown();

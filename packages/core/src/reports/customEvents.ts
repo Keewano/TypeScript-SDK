@@ -8,7 +8,7 @@
  */
 
 import type { CustomEventTypeValue, ResolvedCustomEvent } from '../events';
-import type { KEventDispatcher } from '../dispatcher';
+import type { EventSink } from '../dispatcher';
 import type { ReportCustomEventArgs } from './types/customEvents';
 
 import { CustomEventType, customEventIndexFor, isCustomEventId } from '../events';
@@ -23,7 +23,7 @@ const NEEDS_NAME_OR_ID = 'reportCustomEvent: needs a name or a numeric id';
  * turns that refusal into a dropped event rather than a throw.
  */
 function emitByType(
-  dispatcher: KEventDispatcher,
+  dispatcher: EventSink,
   eventId: number,
   type: CustomEventTypeValue,
   value: unknown,

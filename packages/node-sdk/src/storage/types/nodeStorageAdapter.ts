@@ -33,6 +33,7 @@ interface NodeFsLike {
   readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
   stat(path: string): Promise<Stats>;
   mkdir(path: string, options: { recursive: true }): Promise<string | undefined>;
+  rm(path: string, options: { recursive: true; force: true }): Promise<void>;
 }
 
 /**
@@ -41,6 +42,27 @@ interface NodeFsLike {
  * dir - Adapter-relative directory to sweep.
  */
 interface SweepScratchArgs {
+  dir: string;
+}
+
+/**
+ * Args bags of the directory operations the per-process batch layout
+ * needs beyond the `StorageAdapter` contract.
+ *
+ * dir - Adapter-relative directory.
+ * from - Adapter-relative path to move, a file or a directory.
+ * to - Adapter-relative destination; its parent is created.
+ */
+interface ListDirectoriesArgs {
+  dir: string;
+}
+
+interface MoveArgs {
+  from: string;
+  to: string;
+}
+
+interface RemoveTreeArgs {
   dir: string;
 }
 
@@ -54,4 +76,12 @@ interface IsErrnoArgs {
   code: string;
 }
 
-export type { IsErrnoArgs, NodeFsLike, NodeStorageAdapterArgs, SweepScratchArgs };
+export type {
+  IsErrnoArgs,
+  ListDirectoriesArgs,
+  MoveArgs,
+  NodeFsLike,
+  NodeStorageAdapterArgs,
+  RemoveTreeArgs,
+  SweepScratchArgs,
+};

@@ -6,4 +6,21 @@
 
 export { init } from './init';
 export { reportUserBatch } from './relay';
+export {
+  logError,
+  reportABTestGroupAssignment,
+  reportAdItemsGranted,
+  reportAdOffered,
+  reportAdRevenue,
+  reportCustomEvent,
+  reportGameLanguage,
+  reportInAppPurchase,
+  reportInAppPurchaseItemsGranted,
+  reportInstallCampaign,
+  reportItemsExchange,
+  reportItemsReset,
+  reportOnboardingMilestone,
+  reportSubscriptionItemsGranted,
+  reportSubscriptionRevenue,
+} from './report';
 export { shutdown } from './shutdown';

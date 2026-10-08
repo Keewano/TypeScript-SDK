@@ -2,6 +2,7 @@
  * Contracts for cross-tab consent propagation.
  */
 
+import type { ConsentState } from '@keewano/core';
 import type { WebSdkRuntime } from '../../types/runtime';
 
 /**
@@ -41,4 +42,20 @@ interface AttachConsentSyncArgs {
   win?: ConsentSyncWindowLike;
 }
 
-export type { AttachConsentSyncArgs, ConsentSyncDocumentLike, ConsentSyncWindowLike };
+/**
+ * Arguments of `adoptableConsent`.
+ *
+ * held - Consent state this tab holds in memory.
+ * recorded - Consent state read from the record.
+ */
+interface AdoptableConsentArgs {
+  held: ConsentState;
+  recorded: ConsentState;
+}
+
+export type {
+  AdoptableConsentArgs,
+  AttachConsentSyncArgs,
+  ConsentSyncDocumentLike,
+  ConsentSyncWindowLike,
+};

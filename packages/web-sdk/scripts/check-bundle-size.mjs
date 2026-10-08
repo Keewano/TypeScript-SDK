@@ -14,21 +14,28 @@ import { gzipSync } from 'node:zlib';
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 /**
- * 30KB gzip for the IIFE bundle. Raised from the original 25KB when
+ * 33KB gzip for the IIFE bundle. Raised from the original 25KB when
  * the delivery-correctness work landed: persisting in tabs that do
  * not hold the sender role, gating the exit send on schema
  * registration, and propagating a consent withdrawal that lives on
  * the cookie rung. Those cost about 1KB and each of them closes a
- * path that silently lost data.
+ * path that silently lost data. Raised again from 30KB for the page
+ * session: one session id and batch counter across the pages of a
+ * visit, a page back from the back/forward cache moving to a session
+ * of its own when another tab took its session, the exit journal that
+ * carries a page's last events to the next page, and the hold that
+ * keeps an exit-sent batch from being sent twice at once. Those cost
+ * about 5KB. A CI build stamps a longer pre-release version into the
+ * bundle than a local build does, about 20 B more.
  */
-const GZIP_BUDGET_BYTES = 30 * 1024;
+const GZIP_BUDGET_BYTES = 33 * 1024;
 
 /**
  * The IIFE (the unpkg/jsdelivr artifact) is the only browser bundle.
- * Bundlers get `dist/src` through the `exports` map with
- * `@keewano/core` as a real dependency, which kills the dual-package
- * hazard of an inlined core copy; no separate browser ESM artifact
- * is built or published.
+ * Bundlers get the ES module build in `dist/esm` through the
+ * `exports` map, with `@keewano/core` as a real dependency, which
+ * kills the dual-package hazard of an inlined core copy; no bundled
+ * browser ESM artifact is built or published.
  */
 const BUNDLES = ['dist/browser/keewano.iife.js'];
 

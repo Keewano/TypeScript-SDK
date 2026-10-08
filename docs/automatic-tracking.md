@@ -20,7 +20,7 @@ expects at the start of each session, so it always fires.
 > `expo-device` / `expo-application` on Expo.
 
 > [!NOTE]
-> On the web SDK the burst fires once per page load and is derived from a deliberately
+> On the web SDK the burst fires once per session and is derived from a deliberately
 > minimal user-agent sniff plus `navigator` and `screen`. There is no `platform` option
 > on the web, so these values cannot be overridden. Expect: app launch carries the
 > `appVersion` you pass to `init`, or `undefined` when you pass nothing (a browser has no
@@ -34,7 +34,7 @@ expects at the start of each session, so it always fires.
 | Tracker         | Captures                                                                                                                                                         | Turn off with                                                               |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | Button taps     | taps on `Pressable`, `TouchableOpacity`, `TouchableHighlight` and `TouchableWithoutFeedback` (device SDKs) or delegated clicks on interactive elements (web SDK) | `disableButtonTracking`                                                     |
-| App state       | foreground / background transitions (tab visibility on the web SDK)                                                                                              | `disableAppStateTracking`                                                   |
+| App state       | foreground / background transitions (on the web SDK, a page hidden without being left; moving between pages or closing the page is not a pause)                  | `disableAppStateTracking`                                                   |
 | Back button     | the Android hardware back button (device SDKs only)                                                                                                              | `disableBackHandlerTracking`                                                |
 | Deep links      | links that open your app (device SDKs only)                                                                                                                      | `disableLinkingTracking`                                                    |
 | Errors          | uncaught JavaScript errors (plus unhandled promise rejections on the web SDK)                                                                                    | `disableErrorTracking`                                                      |

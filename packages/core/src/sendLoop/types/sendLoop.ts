@@ -14,6 +14,10 @@ import type { StorageAdapter } from '../../storage';
  * apiKey - Project-scoped secret sent as `K-Token`.
  * installId - 16-byte install UUID sent as `K-InstallId`. A device SDK's
  *   real persisted id, or all-zero for a server-relay loop.
+ * installIdForBatch - Optional per-batch override of `installId`: given
+ *   the loaded batch, returns the 16 bytes to send as `K-InstallId` for
+ *   it. A relay that ships on behalf of many end users passes each
+ *   batch's own user id here. Defaults to `installId` for every batch.
  * getConsent - Callback that returns the current consent state on
  *   every iteration. The runtime singleton is the source of truth;
  *   the loop reads through this function so a consent flip while
@@ -78,6 +82,10 @@ import type { StorageAdapter } from '../../storage';
  *   reserved headers win and a provider throw degrades to no extras.
  * filenameSuffix - Optional multi-writer discriminator this loop's
  *   persists append to batch filenames (see `SaveBatchArgs`).
+ * persist - Optional replacement for the loop's own persist step, for a
+ *   host whose batch numbering or filename suffix can change while the
+ *   loop runs. The loop then leaves `getNextBatchNum`, `filenameSuffix`
+ *   and `onBatchesSealed` to that step. A rejection is swallowed.
  */
 interface RunSendLoopArgs {
   storage: StorageAdapter;
@@ -85,6 +93,7 @@ interface RunSendLoopArgs {
   endpoint: string;
   apiKey: string;
   installId: Uint8Array;
+  installIdForBatch?: (batch: EncodedBatch) => Uint8Array;
   getConsent: () => ConsentState;
   getNextBatchNum: () => number;
   signal: AbortSignal;
@@ -101,6 +110,7 @@ interface RunSendLoopArgs {
   onBatchesSealed?: (batches: readonly EncodedBatch[]) => void;
   getExtraHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
   filenameSuffix?: string;
+  persist?: () => Promise<unknown>;
 }
 
 /**
@@ -125,7 +135,8 @@ interface OnShipPassArgs {
  * dispatcher - See `RunSendLoopArgs.dispatcher`.
  * endpoint - See `RunSendLoopArgs.endpoint`.
  * apiKey - See `RunSendLoopArgs.apiKey`.
- * installId - See `RunSendLoopArgs.installId`.
+ * installIdForBatch - `RunSendLoopArgs.installIdForBatch`, or a function
+ *   returning `RunSendLoopArgs.installId` when the caller passed none.
  * getConsent - See `RunSendLoopArgs.getConsent`.
  * getNextBatchNum - See `RunSendLoopArgs.getNextBatchNum`.
  * signal - See `RunSendLoopArgs.signal`.
@@ -167,13 +178,14 @@ interface OnShipPassArgs {
  * onShipPass - See `RunSendLoopArgs.onShipPass`.
  * onPassEnd - See `RunSendLoopArgs.onPassEnd`.
  * onBatchesSealed - See `RunSendLoopArgs.onBatchesSealed`.
+ * persist - See `RunSendLoopArgs.persist`.
  */
 interface LoopContext {
   storage: StorageAdapter;
   dispatcher: KEventDispatcher;
   endpoint: string;
   apiKey: string;
-  installId: Uint8Array;
+  installIdForBatch: (batch: EncodedBatch) => Uint8Array;
   getConsent: () => ConsentState;
   getNextBatchNum: () => number;
   signal: AbortSignal;
@@ -194,6 +206,7 @@ interface LoopContext {
   onShipPass: ((args: OnShipPassArgs) => void) | undefined;
   onPassEnd: (() => void) | undefined;
   onBatchesSealed: ((batches: readonly EncodedBatch[]) => void) | undefined;
+  persist: (() => Promise<unknown>) | undefined;
 }
 
 /**

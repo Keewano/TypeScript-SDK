@@ -16,6 +16,7 @@ import type {
 } from './types/trackerPipeline';
 import type { WebSdkRuntime } from './types/runtime';
 
+import { writeSessionLink } from './session';
 import {
   ClickTracker,
   ConnectivityTracker,
@@ -108,10 +109,22 @@ function buildBuiltIns({ runtime, config }: BuildBuiltInsArgs): KeewanoTracker[]
     trackers.push(new ErrorTracker());
   }
   if (gates.appState) {
-    trackers.push(new VisibilityTracker({ dispatcher: runtime.dispatcher }));
+    trackers.push(
+      new VisibilityTracker({
+        dispatcher: runtime.dispatcher,
+        onPause: () => runtime.requestExitFlush(),
+      }),
+    );
   }
   if (gates.network) {
-    trackers.push(new ConnectivityTracker({ dispatcher: runtime.dispatcher }));
+    const { session } = runtime;
+    trackers.push(
+      new ConnectivityTracker({
+        dispatcher: runtime.dispatcher,
+        ...(session.link === null ? {} : { lastReported: session.link }),
+        onReport: (link) => writeSessionLink({ session, link }),
+      }),
+    );
   }
   return trackers;
 }

@@ -40,6 +40,7 @@ import type {
 } from '@keewano/core';
 
 import type { KeewanoConfig } from './config';
+import type { SdkRuntime } from './runtime';
 
 interface KeewanoApi {
   init(config: KeewanoConfig): Promise<void>;
@@ -72,4 +73,15 @@ interface KeewanoApi {
   logError(message: string): void;
 }
 
-export type { KeewanoApi };
+/**
+ * Args bag for the facade's `applyConsent`.
+ *
+ * runtime - The runtime the decision applies to.
+ * granted - User decision: `true` -> grant, `false` -> refusal.
+ */
+interface ApplyConsentArgs {
+  runtime: SdkRuntime;
+  granted: boolean;
+}
+
+export type { ApplyConsentArgs, KeewanoApi };

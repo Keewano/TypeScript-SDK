@@ -36,20 +36,41 @@
  * in the background - with the whole held queue on disk. A withdrawal
  * gets the same nudge so the purge happens now, not eventually.
  *
- * It reads, and never records. Recording here would invert the whole
- * point: clearing site data removes the consent record, and a boot-
+ * It never records an initial state the way boot does; the only thing
+ * it records is a refusal it holds. Recording more would invert the
+ * whole point: clearing site data removes the consent record, and a boot-
  * style "no record means fresh install" would turn a withdrawal into
  * a fresh Pending (or, where the host disabled the gate, straight
  * back into sending) in every other tab of the origin.
+ *
+ * A tab holding Denied keeps it over a recorded Pending or NotRequired.
+ * Those two only mirror the page's configuration and every boot
+ * re-derives them, so a tab that booted from a stale read of the record
+ * could otherwise overturn a refusal in all the others.
  */
-import type { AttachConsentSyncArgs, ConsentSyncWindowLike } from './types/consentSync';
+import type {
+  AdoptableConsentArgs,
+  AttachConsentSyncArgs,
+  ConsentSyncWindowLike,
+} from './types/consentSync';
 import type { WebSdkRuntime } from '../types/runtime';
 
-import { readConsentState } from '@keewano/core';
+import {
+  CONSENT_FILENAME,
+  ConsentState,
+  encodeConsentState,
+  readConsentState,
+} from '@keewano/core';
 
 import { LADDER_KEYS } from '../identity';
 import { EVENT_TARGET_METHODS, probeGlobal } from '../probeGlobal';
 import { noopDetach } from '../trackers/noopDetach';
+
+/** The state a tab holding `held` adopts from the `recorded` one. */
+function adoptableConsent({ held, recorded }: AdoptableConsentArgs): ConsentState {
+  const derived = recorded === ConsentState.Pending || recorded === ConsentState.NotRequired;
+  return held === ConsentState.Denied && derived ? ConsentState.Denied : recorded;
+}
 
 /**
  * Adopt the recorded consent decision without awaiting anything.
@@ -66,7 +87,7 @@ import { noopDetach } from '../trackers/noopDetach';
 function adoptRecordedConsentSync(runtime: WebSdkRuntime): void {
   const recorded = runtime.storage.readRecordedConsentSync();
   if (recorded !== null) {
-    runtime.consentState = recorded;
+    runtime.consentState = adoptableConsent({ held: runtime.consentState, recorded });
   }
 }
 
@@ -82,11 +103,10 @@ function attachConsentSync(args: AttachConsentSyncArgs): () => void {
 
   /**
    * Reads resolve asynchronously, so only the newest one may apply:
-   * with today's one-shot consent two in-flight reads always carry
-   * the same recorded value, but the moment consent becomes
-   * changeable, an older read resolving last would overwrite the
-   * newer decision. Detach bumps the token so a read still in flight
-   * cannot write into a runtime being torn down.
+   * the record changes after it is first written (another tab's boot
+   * re-derives Pending or NotRequired), and an older read resolving
+   * last would overwrite the newer value. Detach bumps the token so a
+   * read still in flight cannot write into a runtime being torn down.
    */
   let readToken = 0;
 
@@ -103,8 +123,20 @@ function attachConsentSync(args: AttachConsentSyncArgs): () => void {
       .then((state) => {
         /** No record left (site data cleared) is not a decision to adopt. */
         if (token !== readToken || state === null) return;
-        const changed = runtime.consentState !== state;
-        runtime.consentState = state;
+        const next = adoptableConsent({ held: runtime.consentState, recorded: state });
+        if (next !== state) {
+          /**
+           * Put the refusal back on record: the tab that re-derived over
+           * it adopts Denied through the storage event this write fires.
+           */
+          runtime.storage
+            .writeFile({ path: CONSENT_FILENAME, bytes: encodeConsentState(next) })
+            .catch((err: unknown) => {
+              console.error('attachConsentSync: denial not re-recorded.', err);
+            });
+        }
+        const changed = runtime.consentState !== next;
+        runtime.consentState = next;
         if (changed) runtime.dispatcher.signalSend();
       })
       .catch(() => undefined);
@@ -133,4 +165,4 @@ function attachConsentSync(args: AttachConsentSyncArgs): () => void {
   };
 }
 
-export { adoptRecordedConsentSync, attachConsentSync };
+export { adoptRecordedConsentSync, adoptableConsent, attachConsentSync };

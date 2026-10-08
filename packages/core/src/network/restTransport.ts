@@ -43,6 +43,7 @@ import type {
   TransportContext,
   TransportResult,
   TransportSendArgs,
+  TransportSendSyncArgs,
 } from './types/transport';
 
 import { JSON_CODEC_ID } from '../codec/jsonCodec';
@@ -259,16 +260,18 @@ class RestTransport implements Transport {
    * The only deliberate differences from {@link send} are the content
    * type - the exit request must stay a CORS simple request (see
    * {@link EXIT_CONTENT_TYPE}) because a preflight cannot complete
-   * during teardown - and that the response is never read.
+   * during teardown - and that the response is not awaited: a 2xx
+   * reaches `onDelivered` only if the caller is still alive when it
+   * arrives, and nothing else of the response is read.
    *
    * @returns `true` when the request was handed to the runtime.
    *   `false` means the attempt did not happen at all (no fetch, an
    *   over-size body, or a foreign codec) - never that delivery
    *   failed, which is unknowable here. Either way the caller keeps
-   *   its persisted copy; a batch that also arrives this way is
-   *   deduplicated server-side on resend.
+   *   its persisted copy until `onDelivered` runs; a batch that also
+   *   arrives this way is deduplicated server-side on resend.
    */
-  sendSync(args: TransportSendArgs): boolean {
+  sendSync(args: TransportSendSyncArgs): boolean {
     const { batch, ctx } = args;
     if (batch.codecId !== this.codecId) {
       return false;
@@ -287,13 +290,17 @@ class RestTransport implements Transport {
         keepalive: true,
       });
       /**
-       * Deliberately not awaited: the caller is a closing page and
-       * has no way to act on the outcome. The rejection handler only
-       * exists so a failed request cannot surface as an unhandled
-       * rejection in the host's console.
+       * Deliberately not awaited: the caller may be a closing page.
+       * The rejection handler also covers a throwing `onDelivered`,
+       * so neither can surface as an unhandled rejection in the
+       * host's console.
        */
       resolveTransportFetch()
         .call(globalThis, buildIngestUrl(ctx), init)
+        .then((response) => {
+          void releaseResponseBody(response);
+          if (response.ok) args.onDelivered?.();
+        })
         .catch(() => undefined);
       return true;
     } catch {

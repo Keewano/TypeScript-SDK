@@ -1,6 +1,6 @@
 /**
- * Types for `reportUserBatch`, the single event-emitting entry point of
- * the relay SDK.
+ * Types for `reportUserBatch`, the ship-now entry point of the relay
+ * SDK, and the reporter it hands its `build` callback.
  */
 
 import type {
@@ -17,6 +17,8 @@ import type {
   ReportSubscriptionRevenueArgs,
 } from '@keewano/core';
 
+import type { UserId } from './report';
+
 /**
  * The per-user emission surface handed to a `reportUserBatch` build
  * callback. Every method appends to the one batch being assembled for the
@@ -28,8 +30,8 @@ import type {
  * server, and minus identity / consent / lifecycle calls, which do not
  * belong inside a single user's batch.
  *
- * reportOnboardingMilestone - onboarding step with a per-batch dedup
- *   suffix (repeats become `name (#2)`, `name (#3)`, ...).
+ * reportOnboardingMilestone - onboarding step with a per-user-session
+ *   dedup suffix (repeats become `name (#2)`, `name (#3)`, ...).
  * reportABTestGroupAssignment - experiment exposure (test name + single
  *   ASCII group letter).
  * reportInAppPurchase / reportInAppPurchaseItemsGranted - purchase signal
@@ -71,14 +73,14 @@ interface UserReporter {
  *   `K-Uid` / `.kwub` UserId; required so nothing ships under the empty
  *   user.
  * build - synchronous callback that emits the user's events through the
- *   supplied {@link UserReporter}. It runs against a dedicated per-batch
- *   dispatcher, so every event lands in this one batch. It MUST stay
- *   synchronous: the per-batch dispatcher is only installed for the
- *   duration of the call, so an `await` inside `build` would let later
- *   events escape to the wrong batch.
+ *   supplied {@link UserReporter}. It runs against the user's own queue,
+ *   which is sealed as soon as it returns, so every event lands in that
+ *   user's batch. It MUST stay synchronous: the queue is installed only
+ *   for the duration of the call, and a reporter used after it returns
+ *   throws.
  */
 interface ReportUserBatchArgs {
-  userId: string | bigint;
+  userId: UserId;
   build: (reporter: UserReporter) => void;
 }
 

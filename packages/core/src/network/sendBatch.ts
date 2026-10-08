@@ -17,9 +17,9 @@
  * Plus, conditionally:
  *   K-Tester - only when a non-null, non-empty `testUser` is passed
  *
- * K-InstallId is all-zero for a server-relay batch (a server-side event
- * has no install identity, and an all-zero id is how the server
- * recognizes one) and a real, non-zero id for a device SDK.
+ * K-InstallId is whatever install id the caller resolved for this batch:
+ * a device SDK's persisted id, or the end user's id for a server-relay
+ * batch that belongs to that user.
  *
  * The transport never imposes a timeout. Callers that need one wire
  * an `AbortSignal` in via the `signal` arg.
@@ -49,8 +49,8 @@ const UUID_SIZE = 16;
  * `dataSessionId` is checked twice: first for type and length
  * (`assertUint8Array`), then for the all-zero corruption pattern
  * (`assertNonZeroBytes`), which the SDK never legitimately produces.
- * `installId` is only length-checked: an all-zero installId is the
- * legitimate server-relay sentinel (a server-side event has no install
+ * `installId` is only length-checked: an all-zero installId is
+ * legitimate for a server relay whose key carries no project id (no install
  * identity), while a device SDK validates its install id non-zero at
  * load time, so failing closed on zero here would reject relay batches.
  *
@@ -68,8 +68,8 @@ const UUID_SIZE = 16;
  */
 function validateSendBatchInput(batch: SendBatchInput): void {
   /**
-   * No non-zero check: an all-zero installId is the legitimate
-   * server-relay sentinel (a server-side event has no install identity).
+   * No non-zero check: an all-zero installId is legitimate for a server
+   * relay whose key carries no project id.
    * A device SDK validates its install id non-zero at load time.
    */
   assertUint8Array({
@@ -143,8 +143,8 @@ interface BuildSendBatchHeadersArgs {
 /**
  * Build the K-* headers (plus `Content-Type`) for `POST /in`. Header
  * insertion order is pinned so byte-comparable wire-format test vectors
- * remain stable across builds. `K-InstallId` is always emitted (all-zero
- * for a server-relay batch); `K-Tester` is added only when a tester is
+ * remain stable across builds. `K-InstallId` is always emitted (the id the
+ * caller resolved for the batch); `K-Tester` is added only when a tester is
  * set.
  *
  * Assumes the caller has already run `validateSendBatchInput`, so every
@@ -187,7 +187,7 @@ function buildSendBatchHeaders({
  *   so the send loop can treat them uniformly (retry next cycle).
  * @throws TypeError when any UUID buffer is not a 16-byte
  *   `Uint8Array`, when `dataSessionId` is the all-zero corruption
- *   pattern (`installId` all-zero is the legitimate server-relay
+ *   pattern (`installId` all-zero is legitimate for a server relay
  *   sentinel, and `userId` zero is the legitimate "no developer-supplied
  *   user" marker - both allowed), or when `batch.data` is not a
  *   `Uint8Array`.

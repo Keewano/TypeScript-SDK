@@ -22,6 +22,7 @@ import type { NodeKeewanoConfig } from '../types/config';
 
 import {
   KEEWANO_DEFAULT_BASE_URL,
+  KMultiUserDispatcher,
   configureSdkPlatform,
   hasControlChar,
   isByteString,
@@ -44,6 +45,12 @@ import { BATCHES_DIR } from './helpers/constants';
 import { resolveInstallId } from './helpers/installId';
 import { serializeLifecycle } from './helpers/serialize';
 import { resolveShutdownGraceMs } from './helpers/shutdownGrace';
+import { resolveStorage } from './helpers/storage';
+import { resolveFlushIntervalMs, resolveMaxUsers, resolveUserIdleMs } from './helpers/userLimits';
+import { startIdleSweep } from './idleSweep';
+import { enqueueSealedBatches } from './persistSealed';
+import { startProcessDir } from './processDir';
+import { adoptLeftovers, startReaper } from './reaper';
 import { startSendLoop } from './sendLoop';
 
 /** UUID byte length, for the all-zero userId marker. */
@@ -132,23 +139,17 @@ async function startInitOnce(config: NodeKeewanoConfig): Promise<void> {
 async function startInit(config: NodeKeewanoConfig): Promise<void> {
   /** Tag every outbound request as Node so the server does not read it as React Native. */
   configureSdkPlatform('Node');
-  /**
-   * The type union already rules this out; the check is for a
-   * JavaScript host, which would otherwise reach the adapter's own
-   * throw with nothing naming the config field that is missing.
-   */
-  if (config.storage === undefined && config.dataDir === undefined) {
-    throw new Error('Keewano.init: pass dataDir or storage');
-  }
-  const storage = config.storage ?? new NodeStorageAdapter({ dataDir: config.dataDir as string });
+  const storage = resolveStorage(config);
   const endpoint = config.endpoint ?? KEEWANO_DEFAULT_BASE_URL;
   /**
-   * `installId` identifies the relay to the backend, which requires a
-   * non-zero value. It is the project id from the API-key JWT (or the
-   * `installId` override) - a relay has no per-device id. `userId` is the
-   * all-zero "no user" marker: the inert dispatcher never attributes a
-   * batch (per-user batches carry their own id). Only `dataSessionId` is
-   * real: one per init, shared by every batch this process ships.
+   * `installId` is the process install id: the project id from the API-key
+   * JWT (or the `installId` override). A batch that belongs to an end user
+   * ships that user's id as `K-InstallId` instead (see `batchInstallId`),
+   * so this one reaches the wire only for a batch the process emits for
+   * itself. `userId` is the all-zero "no user" marker: the inert dispatcher
+   * never attributes a batch (per-user batches carry their own id). Only
+   * `dataSessionId` is real: one per init, shared by every batch this
+   * process ships.
    */
   const installId = resolveInstallId(config);
   const userId = new Uint8Array(UUID_BYTE_LENGTH);
@@ -159,27 +160,57 @@ async function startInit(config: NodeKeewanoConfig): Promise<void> {
     dataSessionId,
     customEventSet: config.customEventSet,
   });
+  /**
+   * The queues hand every sealed batch straight to the persistence chain;
+   * `runtime` is assigned below, before any event can reach a queue.
+   */
+  const users = new KMultiUserDispatcher({
+    maxUsers: resolveMaxUsers(config.maxUsers),
+    customEventsVersion: config.customEventSet?.version ?? 0,
+    onSealed: (sealed) => {
+      void enqueueSealedBatches({ runtime, sealed });
+    },
+  });
+  /**
+   * With the default storage every process takes a directory of its own
+   * under the batches root (see `processDir.ts`); a custom adapter or no
+   * disk at all keeps the root. A disk that refuses the lock fails init: a
+   * directory without one would be taken by a neighbour's sweep while this
+   * process writes into it.
+   */
+  const processDir =
+    storage instanceof NodeStorageAdapter ? await startProcessDir({ storage }) : null;
+  const batchesDir = processDir === null ? BATCHES_DIR : processDir.dir;
   const runtime = buildRuntime({
     config,
     endpoint,
     shutdownGraceMs: resolveShutdownGraceMs(config.shutdownGraceMs),
     storage,
+    batchesDir,
+    processDir,
     dispatcher,
+    users,
+    userIdleMs: resolveUserIdleMs(config.userIdleMs),
+    flushIntervalMs: resolveFlushIntervalMs(config.flushIntervalMs),
     installId,
     userId,
     dataSessionId,
   });
   /**
-   * Seed the batchNum counter past whatever a prior run of this dataDir
-   * left on disk. Restarting at 0 would reuse batchNums that unsent
-   * `.kwub` files still carry: a new batch sealed in the same second
-   * overwrites one of them and the backend sees duplicate numbers. The
-   * seed read happens BEFORE the runtime is installed and the loop
-   * starts, so no allocation can race it.
+   * Leftovers first, then the seed: what a dead neighbour or an older
+   * version left behind becomes this process's to ship, and the batchNum
+   * counter must start past it. Restarting the counter at 0 would reuse
+   * batchNums that unsent `.kwub` files still carry: a new batch sealed
+   * in the same second overwrites one of them and the backend sees
+   * duplicate numbers. Both happen BEFORE the runtime is installed and
+   * the loop starts, so no allocation can race them.
    */
-  runtime.nextBatchNum = await seedNextBatchNum({ storage, dir: BATCHES_DIR });
+  await adoptLeftovers(runtime);
+  runtime.nextBatchNum = await seedNextBatchNum({ storage, dir: batchesDir });
   setRuntime(runtime);
   startSendLoop(runtime);
+  startIdleSweep(runtime);
+  startReaper(runtime);
   /**
    * Reclaim what a killed process staged and never renamed. Those files
    * are hidden from the batch listing, so nothing else would ever find
@@ -196,9 +227,11 @@ async function startInit(config: NodeKeewanoConfig): Promise<void> {
    * hour, which no write in flight can be.
    */
   if (storage instanceof NodeStorageAdapter) {
-    storage.sweepOrphanedScratchFiles({ dir: BATCHES_DIR }).catch((err: unknown) => {
-      console.error('Keewano.init: reclaiming abandoned scratch files failed.', err);
-    });
+    for (const dir of [BATCHES_DIR, batchesDir]) {
+      storage.sweepOrphanedScratchFiles({ dir }).catch((err: unknown) => {
+        console.error('Keewano.init: reclaiming abandoned scratch files failed.', err);
+      });
+    }
   }
 }
 

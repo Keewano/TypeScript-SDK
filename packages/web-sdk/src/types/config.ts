@@ -9,13 +9,18 @@
  *   only come from the host build (a bundler-injected constant, a
  *   git SHA). Reported as "undefined" when absent. This is the HOST's
  *   version, not the SDK's: the SDK reports its own on every request.
- * requirePlayerConsent - Initial consent gate behaviour on a fresh
- *   origin. `true` -> `Pending` (events are collected and held on the
- *   client until the host calls `setUserConsent`; a grant ships the
- *   held data, a deny deletes it); `false` -> `NotRequired` (events
- *   flow immediately). Defaults to `true`: on the web, analytics is
- *   expected to stay silent until the visitor consents. Pass `false`
- *   only where no consent requirement applies.
+ * requireUserConsent - Consent gate behaviour. It applies on every init
+ *   to a visitor who has not granted or denied consent, so use the same
+ *   value on every page of the origin. `true` -> `Pending`: events are
+ *   collected and held on the client until the host calls
+ *   `setUserConsent`; a grant ships the held data, a deny deletes it.
+ *   `false` -> `NotRequired`: events flow immediately. Defaults to
+ *   `true`: on the web, analytics is expected to stay silent until the
+ *   visitor consents. Pass `false` only where no consent requirement
+ *   applies.
+ * requirePlayerConsent - Deprecated former name of
+ *   `requireUserConsent`. Still honoured, with a console warning, and
+ *   ignored when `requireUserConsent` is set.
  * endpoint - Override the ingestion HOST for staging / self-host
  *   setups. The browser SDK appends its own API paths, so pass an
  *   origin (`https://ingest.example.com`), not a full endpoint path -
@@ -60,6 +65,7 @@ import type { ResolveWindowName } from '../trackers/types/navigation';
 interface WebKeewanoConfig {
   apiKey: string;
   appVersion?: string;
+  requireUserConsent?: boolean;
   requirePlayerConsent?: boolean;
   endpoint?: string;
   storage?: StorageAdapter;

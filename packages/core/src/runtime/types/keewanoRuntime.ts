@@ -1,4 +1,4 @@
-import type { KEventDispatcher } from '../../dispatcher';
+import type { EventSink } from '../../dispatcher';
 import type { CustomEventSet } from '../../network';
 import type { StorageAdapter } from '../../storage';
 
@@ -24,7 +24,7 @@ import type { StorageAdapter } from '../../storage';
  *   reportUserRegisteredBeforeSDKIntegration callers; `null` when idle.
  */
 interface KeewanoRuntime {
-  dispatcher: KEventDispatcher;
+  dispatcher: EventSink;
   storage: StorageAdapter;
   installId: Uint8Array;
   userId: Uint8Array;

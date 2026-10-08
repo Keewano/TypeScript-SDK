@@ -12,6 +12,7 @@ export type {
   TransportContext,
   TransportResult,
   TransportSendArgs,
+  TransportSendSyncArgs,
 } from './types/transport';
 export type {
   CustomEventMapStatus,

@@ -2,7 +2,7 @@
  * Contracts for the batch-queue write bookkeeping.
  */
 
-import type { EncodedBatch, OnShipPassArgs } from '@keewano/core';
+import type { EncodedBatch, OnShipPassArgs, StorageAdapter } from '@keewano/core';
 
 import type { WebSdkRuntime } from '../../types/runtime';
 
@@ -20,30 +20,44 @@ interface PersistQueuedBatchesArgs {
 }
 
 /**
- * Observers the send loop reports through, because it writes and
- * drains the same queue from inside core.
+ * Observers the send loop reports through, because it drains the same
+ * queue from inside core.
  *
- * onBatchesSealed - Reports a persist of the loop's own swap.
+ * onPassEnd - Reports the end of every loop iteration's decision; the
+ *   loop's own persist has settled by then.
  * onShipPass - Reports what a completed ship pass left on disk.
  */
 interface QueueObservers {
-  onBatchesSealed: () => void;
+  onPassEnd: () => void;
   onShipPass: (args: OnShipPassArgs) => void;
+}
+
+/**
+ * Arguments of `readQueueSeed`.
+ *
+ * storage - The queue adapter.
+ * filenameSuffix - Filename suffix of the session this page reports
+ *   under.
+ */
+interface ReadQueueSeedArgs {
+  storage: StorageAdapter;
+  filenameSuffix: string;
 }
 
 /**
  * What a boot-time read of the queue directory tells the session.
  *
- * nextBatchNum - First batch number this session may allocate: one
- *   past the highest already on disk, so a restart cannot reuse a
- *   number an unsent file still carries.
+ * sessionNextBatchNum - One past the highest batch number on disk that
+ *   carries this session's filename suffix (0 when none does). A
+ *   continuing session numbers from its own files, so other tabs'
+ *   sessions leave no gaps in its sequence.
  * queueEmpty - `true` only when the directory was read and held no
  *   batches. A read that failed reports `false`, because a session
  *   that cannot see the queue must not assume it is empty.
  */
 interface QueueSeed {
-  nextBatchNum: number;
+  sessionNextBatchNum: number;
   queueEmpty: boolean;
 }
 
-export type { PersistQueuedBatchesArgs, QueueObservers, QueueSeed };
+export type { PersistQueuedBatchesArgs, QueueObservers, QueueSeed, ReadQueueSeedArgs };

@@ -41,4 +41,16 @@ interface AttachExitFlushArgs {
   win?: ExitFlushWindowLike;
 }
 
-export type { AttachExitFlushArgs, ExitFlushDocumentLike, ExitFlushWindowLike };
+/**
+ * What `attachExitFlush` hands back.
+ *
+ * detach - Removes both triggers and drops a queued follow-up.
+ * flush - Runs the guarded flush now, under the same latch as the
+ *   triggers: one already in flight queues a single follow-up.
+ */
+interface ExitFlushHandle {
+  detach: () => void;
+  flush: () => void;
+}
+
+export type { AttachExitFlushArgs, ExitFlushDocumentLike, ExitFlushHandle, ExitFlushWindowLike };

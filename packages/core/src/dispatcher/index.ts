@@ -13,6 +13,8 @@
  */
 
 export type { KBatchArgs } from './batch';
+export type { EventSink } from './types/eventSink';
+export type { KMultiUserDispatcherArgs, SealedUserBatches } from './types/multiUserDispatcher';
 export type {
   AddEventBoolArgs,
   AddEventDateTimeArgs,
@@ -24,3 +26,5 @@ export type {
 } from './dispatcher';
 export { KBatch } from './batch';
 export { KEventDispatcher } from './dispatcher';
+export { KMultiUserDispatcher } from './multiUserDispatcher';
+export type { UserEventSink } from './userEventSink';

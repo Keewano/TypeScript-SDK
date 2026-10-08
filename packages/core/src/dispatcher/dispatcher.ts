@@ -10,12 +10,13 @@
  * the caller's perspective. External readers of `sendingBatch` never
  * observe a partially-cleared accumulator.
  *
- * Scope: input validation, frame-timestamp policy, threshold
- * bookkeeping, atomic swap, signal mechanism, persist bookkeeping,
- * and identity setters. Byte encoding and cut placement live in the
- * codec's builder; storage-aware behaviours (custom-event map
- * loading, the send loop, on-disk batch sizing) live in the storage /
- * network layers.
+ * Scope: the collection gate, threshold bookkeeping, atomic swap,
+ * signal mechanism, persist bookkeeping, and identity setters. Input
+ * validation and the frame-timestamp policy live in `EventAppender`,
+ * shared with the per-user queues of `KMultiUserDispatcher`; byte
+ * encoding and cut placement live in the codec's builder; storage-aware
+ * behaviours (custom-event map loading, the send loop, on-disk batch
+ * sizing) live in the storage / network layers.
  *
  * @example
  * ```ts
@@ -44,6 +45,7 @@ import type {
   KEventDispatcherArgs,
   WaitForSignalArgs,
 } from './types/dispatcher';
+import type { EventSink } from './types/eventSink';
 import type { Codec } from '../codec/types/codec';
 
 import { BinaryCodec } from '../codec/binaryCodec';
@@ -53,6 +55,7 @@ import { KEvents } from '../events/kevents';
 import { hasControlChar, isByteString } from '../validation';
 
 import { KBatch } from './batch';
+import { EventAppender } from './eventAppender';
 
 /**
  * Wire-protocol byte sizes referenced by `sendIfNeeded`.
@@ -71,11 +74,11 @@ const THRESHOLDS = {
   WAKE: 1024,
 } as const;
 
-class KEventDispatcher {
+class KEventDispatcher implements EventSink {
   private inBatch: KBatch;
   private sendingBatch: KBatch;
   private userId: Uint8Array;
-  private frameTimestamp: number;
+  private readonly appender: EventAppender;
   private testUserName: string | null;
   private sendTestUserName: string | null;
 
@@ -172,7 +175,13 @@ class KEventDispatcher {
       builder: resolvedCodec.createBuilder({ cutThresholdBytes: THRESHOLDS.CUT }),
     });
     this.userId = userId;
-    this.frameTimestamp = initialTimestamp;
+    this.appender = new EventAppender({
+      initialTimestamp,
+      target: () => this.inBatch.builder,
+      afterAppend: () => {
+        this.sendIfNeeded();
+      },
+    });
     this.testUserName = null;
     this.sendTestUserName = null;
     this.signalResolver = null;
@@ -193,13 +202,7 @@ class KEventDispatcher {
    * @param unixSec - UTC Unix seconds.
    */
   setFrameTimestamp(unixSec: number): void {
-    assertIntInRange({
-      fnName: 'setFrameTimestamp',
-      max: LIMITS.UINT32_MAX,
-      min: 0,
-      n: unixSec,
-    });
-    this.frameTimestamp = unixSec;
+    this.appender.setFrameTimestamp(unixSec);
   }
 
   /**
@@ -273,9 +276,7 @@ class KEventDispatcher {
 
   addEvent(eventId: number): void {
     if (this.refusesCollection()) return;
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEvent({ eventId, timestamp });
-    this.sendIfNeeded();
+    this.appender.addEvent(eventId);
   }
 
   /**
@@ -289,14 +290,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and string payload.
    */
-  addEventString({ eventId, str }: AddEventStringArgs): void {
+  addEventString(args: AddEventStringArgs): void {
     if (this.refusesCollection()) return;
-    if (typeof str !== 'string') {
-      throw new TypeError('addEventString: not a string');
-    }
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventString({ eventId, timestamp, str });
-    this.sendIfNeeded();
+    this.appender.addEventString(args);
   }
 
   /**
@@ -304,17 +300,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and uint32 value.
    */
-  addEventUint32({ eventId, value }: AddEventNumberArgs): void {
+  addEventUint32(args: AddEventNumberArgs): void {
     if (this.refusesCollection()) return;
-    assertIntInRange({
-      fnName: 'addEventUint32',
-      max: LIMITS.UINT32_MAX,
-      min: 0,
-      n: value,
-    });
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventUint32({ eventId, timestamp, value });
-    this.sendIfNeeded();
+    this.appender.addEventUint32(args);
   }
 
   /**
@@ -323,23 +311,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID, x, and y.
    */
-  addEventUint16x2({ eventId, x, y }: AddEventUint16x2Args): void {
+  addEventUint16x2(args: AddEventUint16x2Args): void {
     if (this.refusesCollection()) return;
-    assertIntInRange({
-      fnName: 'addEventUint16x2 x',
-      max: LIMITS.UINT16_MAX,
-      min: 0,
-      n: x,
-    });
-    assertIntInRange({
-      fnName: 'addEventUint16x2 y',
-      max: LIMITS.UINT16_MAX,
-      min: 0,
-      n: y,
-    });
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventUint16x2({ eventId, timestamp, x, y });
-    this.sendIfNeeded();
+    this.appender.addEventUint16x2(args);
   }
 
   /**
@@ -350,18 +324,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and date (JS `Date` or Unix seconds).
    */
-  addEventDateTime({ eventId, date }: AddEventDateTimeArgs): void {
+  addEventDateTime(args: AddEventDateTimeArgs): void {
     if (this.refusesCollection()) return;
-    const dateUnixSec = typeof date === 'number' ? date : Math.floor(date.getTime() / 1000);
-    assertIntInRange({
-      fnName: 'addEventDateTime',
-      max: LIMITS.UINT32_MAX,
-      min: 0,
-      n: dateUnixSec,
-    });
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventDateTime({ eventId, timestamp, dateUnixSec });
-    this.sendIfNeeded();
+    this.appender.addEventDateTime(args);
   }
 
   /**
@@ -369,17 +334,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and signed int32 value.
    */
-  addEventInt32({ eventId, value }: AddEventNumberArgs): void {
+  addEventInt32(args: AddEventNumberArgs): void {
     if (this.refusesCollection()) return;
-    assertIntInRange({
-      fnName: 'addEventInt32',
-      max: LIMITS.INT32_MAX,
-      min: LIMITS.INT32_MIN,
-      n: value,
-    });
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventInt32({ eventId, timestamp, value });
-    this.sendIfNeeded();
+    this.appender.addEventInt32(args);
   }
 
   /**
@@ -389,14 +346,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and boolean.
    */
-  addEventBool({ eventId, flag }: AddEventBoolArgs): void {
+  addEventBool(args: AddEventBoolArgs): void {
     if (this.refusesCollection()) return;
-    if (typeof flag !== 'boolean') {
-      throw new TypeError('addEventBool: not a boolean');
-    }
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventBool({ eventId, timestamp, flag });
-    this.sendIfNeeded();
+    this.appender.addEventBool(args);
   }
 
   /**
@@ -405,17 +357,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and byte value in [0, 255].
    */
-  addEventUint8({ eventId, value }: AddEventNumberArgs): void {
+  addEventUint8(args: AddEventNumberArgs): void {
     if (this.refusesCollection()) return;
-    assertIntInRange({
-      fnName: 'addEventUint8',
-      max: 0xff,
-      min: 0,
-      n: value,
-    });
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventUint8({ eventId, timestamp, value });
-    this.sendIfNeeded();
+    this.appender.addEventUint8(args);
   }
 
   /**
@@ -425,14 +369,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID and float value.
    */
-  addEventFloat32({ eventId, value }: AddEventNumberArgs): void {
+  addEventFloat32(args: AddEventNumberArgs): void {
     if (this.refusesCollection()) return;
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
-      throw new TypeError('addEventFloat32: not a finite number');
-    }
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventFloat32({ eventId, timestamp, value });
-    this.sendIfNeeded();
+    this.appender.addEventFloat32(args);
   }
 
   /**
@@ -442,20 +381,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID, pre-truncated string, and byte code.
    */
-  addEventStringChar({ eventId, str, charCode }: AddEventStringCharArgs): void {
+  addEventStringChar(args: AddEventStringCharArgs): void {
     if (this.refusesCollection()) return;
-    if (typeof str !== 'string') {
-      throw new TypeError('addEventStringChar: not a string');
-    }
-    assertIntInRange({
-      fnName: 'addEventStringChar charCode',
-      max: 0xff,
-      min: 0,
-      n: charCode,
-    });
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventStringChar({ eventId, timestamp, str, charCode });
-    this.sendIfNeeded();
+    this.appender.addEventStringChar(args);
   }
 
   /**
@@ -466,14 +394,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID, pre-truncated label, normalized items.
    */
-  addEventStringItems({ eventId, str, items }: AddEventStringItemsArgs): void {
+  addEventStringItems(args: AddEventStringItemsArgs): void {
     if (this.refusesCollection()) return;
-    if (typeof str !== 'string') {
-      throw new TypeError('addEventStringItems: not a string');
-    }
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventStringItems({ eventId, timestamp, str, items });
-    this.sendIfNeeded();
+    this.appender.addEventStringItems(args);
   }
 
   /**
@@ -483,14 +406,9 @@ class KEventDispatcher {
    *
    * @param args - Event ID, pre-truncated label, normalized sides.
    */
-  addEventStringItemsExchange({ eventId, str, from, to }: AddEventStringItemsExchangeArgs): void {
+  addEventStringItemsExchange(args: AddEventStringItemsExchangeArgs): void {
     if (this.refusesCollection()) return;
-    if (typeof str !== 'string') {
-      throw new TypeError('addEventStringItemsExchange: not a string');
-    }
-    const timestamp = this.resolveHeader(eventId);
-    this.inBatch.builder.addEventStringItemsExchange({ eventId, timestamp, str, from, to });
-    this.sendIfNeeded();
+    this.appender.addEventStringItemsExchange(args);
   }
 
   // --- swap + signal ---
@@ -695,17 +613,15 @@ class KEventDispatcher {
      * also stamps the id onto the in-batch, so running it while
      * collection is refused would attach the identity of the person who
      * refused to a batch. The whole call is a no-op instead. It writes
-     * through the builder rather than through `addEvent`, which is why
+     * through the appender rather than through `addEvent`, which is why
      * it needs its own guard - the one place a reader could reasonably
      * assume was already covered.
      */
     if (this.refusesCollection()) return;
 
-    const timestamp = this.resolveHeader(KEvents.USER_ID_ASSIGNED);
-    this.inBatch.builder.addEvent({ eventId: KEvents.USER_ID_ASSIGNED, timestamp });
+    this.appender.addEvent(KEvents.USER_ID_ASSIGNED);
     this.userId = userId;
     this.inBatch.userId = userId;
-    this.sendIfNeeded();
   }
 
   /**
@@ -732,32 +648,6 @@ class KEventDispatcher {
   }
 
   // --- internal helpers ---
-
-  /**
-   * Validate the record-header pair (current frame timestamp + event
-   * id) and return the timestamp the builder must stamp. Kept as the
-   * single validation point for every addEvent path; the historical
-   * `writeHeader` fnName is preserved in the error messages.
-   */
-  private resolveHeader(eventId: number): number {
-    const ts = this.frameTimestamp;
-
-    assertIntInRange({
-      fnName: 'writeHeader frameTimestamp',
-      max: LIMITS.UINT32_MAX,
-      min: 0,
-      n: ts,
-    });
-
-    assertIntInRange({
-      fnName: 'writeHeader eventId',
-      max: LIMITS.UINT16_MAX,
-      min: 0,
-      n: eventId,
-    });
-
-    return ts;
-  }
 
   /**
    * Wake the send loop once the in-batch crosses the WAKE threshold

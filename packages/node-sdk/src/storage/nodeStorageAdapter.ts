@@ -17,8 +17,10 @@
  * stage a uniquely-named scratch sibling and the final `rename` wins
  * cleanly.
  *
- * This file holds only the `StorageAdapter` contract surface; the
- * stateless errno / stat / parent / cleanup helpers live in
+ * This file holds the `StorageAdapter` contract surface and the
+ * directory operations the per-process batch layout needs
+ * (`listDirectories`, `move`, `removeTree`);
+ * the stateless errno / stat / parent / cleanup helpers live in
  * `./helpers/fs`.
  *
  * @example
@@ -33,8 +35,11 @@
 import type { Dirent } from 'node:fs';
 
 import type {
+  ListDirectoriesArgs,
+  MoveArgs,
   NodeFsLike,
   NodeStorageAdapterArgs,
+  RemoveTreeArgs,
   SweepScratchArgs,
 } from './types/nodeStorageAdapter';
 
@@ -294,6 +299,62 @@ class NodeStorageAdapter implements StorageAdapter {
       throw new Error('fileSize: path is a directory');
     }
     return stats.size;
+  }
+
+  /**
+   * Lists the direct subdirectories of `dir`, sorted lexicographically.
+   *
+   * @returns The names, or an empty array when the directory does not exist.
+   */
+  async listDirectories({ dir }: ListDirectoriesArgs): Promise<string[]> {
+    validPath({ path: dir, fnName: 'listDirectories' });
+    const fullDir = this.resolveFullPath(dir);
+    let entries: Dirent[];
+    try {
+      entries = await this.fs.readdir(fullDir, { withFileTypes: true });
+    } catch (error) {
+      if (isAbsentPath(error)) {
+        return [];
+      }
+      throw error;
+    }
+    const names = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    names.sort((a, b) => a.localeCompare(b));
+    return names;
+  }
+
+  /**
+   * Move a file or a directory within the sandbox, atomically: the one
+   * `rename` that makes a claim on a directory succeed for exactly one of
+   * the processes racing for it.
+   *
+   * @returns `false` when `from` does not exist (another process moved
+   *   it first), `true` once it is at `to`.
+   */
+  async move({ from, to }: MoveArgs): Promise<boolean> {
+    validPath({ path: from, fnName: 'move' });
+    validPath({ path: to, fnName: 'move' });
+    const fullTo = this.resolveFullPath(to);
+    await ensureParentDir(this.fs, fullTo);
+    try {
+      await this.fs.rename(this.resolveFullPath(from), fullTo);
+      return true;
+    } catch (error) {
+      if (isAbsentPath(error)) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Remove `dir` with everything in it. For a directory this process
+   * has claimed and emptied of batches: what remains there is the dead
+   * owner's lock and scratch.
+   */
+  async removeTree({ dir }: RemoveTreeArgs): Promise<void> {
+    validPath({ path: dir, fnName: 'removeTree' });
+    await this.fs.rm(this.resolveFullPath(dir), { recursive: true, force: true });
   }
 
   /**

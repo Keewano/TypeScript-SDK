@@ -1,14 +1,17 @@
 /**
- * Relay install-id resolution. A server relay has no per-device install
- * id, but the backend requires a non-zero `K-InstallId`. The project id
- * embedded in the API-key JWT (the same token already identifies the
- * project) is a stable, backend-known value, so the relay sends that. A
- * host may override it with `config.installId`; a key that is not a
- * project JWT (e.g. a test key) falls back to the all-zero id, in which
- * case the backend rejects the request on the `K-Token` anyway.
+ * Relay install-id resolution. The backend requires a non-zero
+ * `K-InstallId` on every batch. A batch that belongs to an end user
+ * carries that user's id as its install id: the server has no device of
+ * its own, and the user is the install the data belongs to. A batch the
+ * process emits for itself (no user) carries the project id embedded in
+ * the API-key JWT (the same token already identifies the project), or
+ * `config.installId` when set; a key that is not a project JWT (e.g. a
+ * test key) falls back to the all-zero id, in which case the backend
+ * rejects the request on the `K-Token` anyway.
  */
 
 import type { NodeKeewanoConfig } from '../../types/config';
+import type { BatchInstallIdArgs } from '../../types/installId';
 
 import { uuidToBytes } from '@keewano/core';
 
@@ -62,4 +65,13 @@ function resolveInstallId(config: Pick<NodeKeewanoConfig, 'apiKey' | 'installId'
   return new Uint8Array(UUID_BYTE_LENGTH);
 }
 
-export { resolveInstallId };
+/**
+ * The `K-InstallId` for one persisted batch: the end user's id when the
+ * batch belongs to a user, the process install id otherwise.
+ */
+function batchInstallId({ batch, processInstallId }: BatchInstallIdArgs): Uint8Array {
+  const { userId } = batch.metadata;
+  return userId.every((byte) => byte === 0) ? processInstallId : userId;
+}
+
+export { batchInstallId, resolveInstallId };

@@ -59,6 +59,17 @@ interface TransportSendArgs {
 }
 
 /**
+ * Args for `Transport.sendSync`: those of `send`, plus:
+ *
+ * onDelivered - Called once the server answered the request with a
+ *   2xx, if the caller is still alive to hear it; never for any other
+ *   outcome.
+ */
+interface TransportSendSyncArgs extends TransportSendArgs {
+  onDelivered?: () => void;
+}
+
+/**
  * A batch delivery protocol. `codecId` names the codec whose payloads
  * this transport understands; the send loop pairs a loaded batch with
  * the transport whose `codecId` matches.
@@ -66,16 +77,24 @@ interface TransportSendArgs {
  * `sendSync` is the optional exit-path delivery: a hand-off that
  * completes without the caller awaiting anything, for the one moment
  * a normal send cannot serve - a browser tab being torn down, where
- * no promise is guaranteed to resume. It reports only whether the
+ * no promise is guaranteed to resume. It returns only whether the
  * runtime accepted the payload for delivery, never whether the
- * server received it, so a caller must keep its persisted copy and
- * let ordinary delivery resolve the duplicate. Transports without a
- * fire-and-forget channel simply omit it.
+ * server received it; that arrives through `onDelivered`, which a
+ * page already torn down never hears. So a caller must keep its
+ * persisted copy until then and let ordinary delivery resolve the
+ * duplicate. Transports without a fire-and-forget channel simply
+ * omit it.
  */
 interface Transport {
   readonly codecId: string;
   send(args: TransportSendArgs): Promise<TransportResult>;
-  sendSync?(args: TransportSendArgs): boolean;
+  sendSync?(args: TransportSendSyncArgs): boolean;
 }
 
-export type { Transport, TransportContext, TransportResult, TransportSendArgs };
+export type {
+  Transport,
+  TransportContext,
+  TransportResult,
+  TransportSendArgs,
+  TransportSendSyncArgs,
+};

@@ -89,21 +89,21 @@ Keewano.setUserConsent(false); // deny: everything held is deleted
 
 Call it any time after `init` is issued (snippet pages can call it
 even earlier - it queues like every other method). The decision
-persists across visits and is one-shot: once the visitor has granted
-or denied, later `setUserConsent` calls are no-ops - the same rule the
-device SDKs follow.
+persists across visits, and a later call changes it: `false` after a
+grant deletes everything held and stops delivery, `true` after a
+refusal resumes it - the same rule the device SDKs follow.
 
 Where no consent requirement applies, opt out of the gate and events
 flow immediately:
 
 ```ts
-Keewano.init({ apiKey: 'YOUR_API_KEY', requirePlayerConsent: false });
+Keewano.init({ apiKey: 'YOUR_API_KEY', requireUserConsent: false });
 ```
 
-All SDK state (identity, consent, the event queue) lives in first-party
-storage on your origin - localStorage, first-party cookies, and
-IndexedDB. The SDK sets no third-party cookies, and at runtime it talks
-to nothing but the Keewano ingress.
+All SDK state (identity, consent, the session, the event queue) lives in
+first-party storage on your origin - localStorage, sessionStorage,
+first-party cookies, and IndexedDB. The SDK sets no third-party cookies,
+and at runtime it talks to nothing but the Keewano ingress.
 
 ## License
 

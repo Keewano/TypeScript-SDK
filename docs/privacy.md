@@ -2,9 +2,9 @@
 
 # Data Privacy
 
-The SDK is built to respect player consent. The device SDKs start collecting
+The SDK is built to respect user consent. The device SDKs start collecting
 immediately by default; turn on the consent gate and nothing leaves the device until
-the player agrees. The web SDK boots with the gate already on (`requirePlayerConsent`
+the user agrees. The web SDK boots with the gate already on (`requireUserConsent`
 defaults to `true` there) - pass `false` to opt out where no consent requirement
 applies.
 
@@ -33,28 +33,29 @@ set one, and a session id. See [Automatic Tracking](automatic-tracking.md) and
 
 ## The consent gate
 
-Pass `requirePlayerConsent: true` to hold all sending until the player decides.
+Pass `requireUserConsent: true` to hold all sending until the user decides.
 
 ```typescript
-Keewano.init({ apiKey: '...', requirePlayerConsent: true });
+Keewano.init({ apiKey: '...', requireUserConsent: true });
 ```
 
 > [!IMPORTANT]
-> This option is read only on the first launch of an install (on the web, the first
-> visit to an origin). After that the state recorded on the device wins and the option
-> is ignored. Turning the gate on in a later release does **not** retroactively gate
-> installs already recorded as `Not required`, and turning it off does not release
-> installs already recorded as `Pending`. To change the gate for existing users, drive
-> the decision through `setUserConsent` instead.
+> This option applies on every launch (on the web, every page load) until the user
+> decides. If a later release turns the gate off, installs still recorded as `Pending`
+> move to `Not required`, and the events they held are then sent. If a later release
+> turns the gate on, installs recorded as `Not required` move back to `Pending`. A
+> recorded `Granted` or `Denied` is the user's decision, and the option never changes
+> it. On the web, pass the same value on every page of the site: the last page loaded
+> sets the state for every open tab.
 
 While the gate is pending, events are still collected and stored locally - they are
-just not sent. Once the player decides, flip the gate:
+just not sent. Once the user decides, flip the gate:
 
 ```typescript
-// player agreed
+// user agreed
 await Keewano.setUserConsent(true);
 
-// player declined
+// user declined
 await Keewano.setUserConsent(false);
 ```
 
@@ -62,35 +63,33 @@ Call it only after `Keewano.init` has been started. A call made before init (or 
 `shutdown`) is rejected on the device SDKs and logged-and-dropped on the web SDK; the
 decision is not recorded either way.
 
-| State        | How you reach it                                                                               | What happens                                           |
-| ------------ | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| Not required | device SDKs: `requirePlayerConsent` omitted or `false`; web SDK: `requirePlayerConsent: false` | events flow immediately                                |
-| Pending      | device SDKs: `requirePlayerConsent: true`; web SDK: option omitted or `true`; no decision yet  | events are collected and held locally, nothing is sent |
-| Granted      | `setUserConsent(true)`                                                                         | the events still held plus all future events are sent  |
-| Denied       | `setUserConsent(false)`                                                                        | queued events are deleted, nothing is sent             |
+| State        | How you reach it                                                                            | What happens                                           |
+| ------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Not required | device SDKs: `requireUserConsent` omitted or `false`; web SDK: `requireUserConsent: false`  | events flow immediately                                |
+| Pending      | device SDKs: `requireUserConsent: true`; web SDK: option omitted or `true`; no decision yet | events are collected and held locally, nothing is sent |
+| Granted      | `setUserConsent(true)`                                                                      | the events still held plus all future events are sent  |
+| Denied       | `setUserConsent(false)`                                                                     | queued events are deleted, nothing is sent             |
 
 The held queue is capped like any other (50 MB device, 10 MB web). A gate left pending
 long enough to fill the cap will have its oldest held batches replaced by drop markers
 before a grant can ship them. See [Offline Analytics](offline.md).
 
 > [!IMPORTANT]
-> Denial is real deletion: when the player declines, the queued stored batches are
-> removed, not just held. The first decision is final for this install: once the state
-> is Granted or Denied, later `setUserConsent` calls are no-ops.
+> Denial is real deletion: when the user declines, the queued stored batches are
+> removed, not just held. A later call changes the decision: `setUserConsent(false)`
+> after a grant deletes the queue and stops sending, `setUserConsent(true)` after a
+> refusal resumes it.
 
 > [!NOTE]
 > A consent decision takes effect immediately in memory and is saved to disk
 > best-effort. In the rare case that write fails, the decision still holds for the
-> current session; the next launch falls back to `Pending` (the conservative default)
-> and re-prompts.
+> current session; the next launch reads the record as it was before the call.
 
 ### Withdrawing consent after a grant
 
-There is no way back from `Granted`. `setUserConsent(false)` on an install that has
-already granted returns with the state unchanged and keeps sending, and the SDK
-exposes no call that deletes data already collected or already delivered. If your app
-needs a working "withdraw consent" control, do not wire it to `setUserConsent` alone -
-stop calling the SDK, or handle the erasure outside it.
+Call `setUserConsent(false)`. The in-memory buffers are cleared, every queued batch is
+deleted and nothing is sent until a later `setUserConsent(true)`. The SDK exposes no
+call that deletes data already delivered; handle that erasure outside it.
 
 ## What is stored locally
 
@@ -100,17 +99,34 @@ The SDK keeps a small amount of state in your app's private storage:
 - the current consent state
 - the queue of not-yet-sent event batches
 - the QA test-user marker, once you call `markAsTestUser`
+- in the browser, the current session id and its batch counter, so a session carries
+  across the pages of one visit
 - a one-shot marker recording that a pre-SDK registration date was already reported
   (device SDKs only, written by `reportUserRegisteredBeforeSDKIntegration`)
 
 There is no third-party storage: on the device SDKs everything stays inside your app's
 sandbox, and on the web everything is first-party to your origin.
 
-In the browser that state is spread across three first-party mechanisms:
+In the browser that state is spread across four first-party mechanisms:
 
-- `localStorage`, under the keys `keewano.identity` (install id and user id) and
-  `keewano.consent` (the consent record)
-- first-party cookies holding the same two values, written only when `localStorage`
+- `localStorage`, under these keys:
+  - `keewano.identity` (install id and user id) and `keewano.consent` (the consent record)
+  - one `keewano.owner.<id>` per recent session. It says which page of the tab holds the
+    session, or when the last page left and where its batch numbering stopped. A later
+    page load removes it one day after its last use.
+  - `keewano.exit.<batch>_<id>`: the last event batches of a closed page, kept until the
+    next page loads (at most 256K characters in total). They are removed when a later page
+    moves them into the queue, when consent is refused or withdrawn, or when site data is
+    cleared.
+  - `keewano.sent.<batch>_<id>`: only the time when the SDK sent a batch as the page was
+    hidden or closed. For 15 seconds after that time, the SDK does not resend the batch.
+    The key is removed when the backend confirms the batch to a page that is still open,
+    or by a later check after the 15 seconds.
+- `sessionStorage`, under the key `keewano.session`: the tab's session id, its next
+  batch number and its last reported connectivity state. It is cleared when the tab
+  closes. When the browser reopens the tab, it restores the record too, but the session
+  continues only if the tab comes back within two minutes of leaving
+- first-party cookies holding the identity and consent values, written only when `localStorage`
   is unavailable or rejects the write, with `Path=/`, `SameSite=Lax`, a 400-day
   `Max-Age`, and `Secure` on HTTPS pages. On HTTPS the cookie names carry the
   `__Host-` prefix - `__Host-keewano.identity` and `__Host-keewano.consent` - which

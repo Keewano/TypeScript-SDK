@@ -8,17 +8,22 @@
  *   send-loop action (`'send'` / `'delete'` / `'keep'`).
  * - `loadOrInitConsentState` / `setConsent` - the persistent
  *   transition surface backing those decisions.
+ * - `resolveRequireUserConsent` - resolves the consent-gate option
+ *   of a platform config, including its deprecated alias.
  */
 
 export type { ConsentGateDecision } from './types/consentGate';
 export type { LoadOrInitConsentStateArgs, SetConsentArgs } from './types/consentStateMachine';
+export type { ResolveRequireUserConsentArgs } from './types/resolveRequireUserConsent';
 
 export { CONSENT_FILE_SIZE, CONSENT_FILENAME } from './helpers/constants';
 export { ConsentState } from './consentState';
 export { consentGate } from './consentGate';
 export {
   decodeConsentState,
+  encodeConsentState,
   loadOrInitConsentState,
   readConsentState,
   setConsent,
 } from './consentStateMachine';
+export { resolveRequireUserConsent } from './resolveRequireUserConsent';

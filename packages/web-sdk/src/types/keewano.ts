@@ -13,6 +13,7 @@
 
 import type {
   ConsentState,
+  EncodedBatch,
   ReportABTestGroupAssignmentArgs,
   ReportAdItemsGrantedArgs,
   ReportAdOfferedArgs,
@@ -27,6 +28,7 @@ import type {
 } from '@keewano/core';
 
 import type { WebKeewanoConfig } from './config';
+import type { WebSdkRuntime } from './runtime';
 
 interface WebKeewanoApi {
   init(config: WebKeewanoConfig): Promise<void>;
@@ -68,4 +70,19 @@ interface WarnIfConsentUnmovedArgs {
   recorded: ConsentState;
 }
 
-export type { WarnIfConsentUnmovedArgs, WebKeewanoApi };
+/**
+ * Args bag for the facade's `sendBatchesAtExit` helper. Internal to
+ * the facade; not re-exported from the package.
+ *
+ * runtime - Session whose page is sending at exit.
+ * batches - The batches just sealed, in ascending batch order.
+ * saved - Settles once the persist writing those batches to the queue
+ *   has landed or failed.
+ */
+interface SendBatchesAtExitArgs {
+  runtime: WebSdkRuntime;
+  batches: readonly EncodedBatch[];
+  saved: () => Promise<unknown>;
+}
+
+export type { SendBatchesAtExitArgs, WarnIfConsentUnmovedArgs, WebKeewanoApi };

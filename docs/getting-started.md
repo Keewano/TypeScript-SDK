@@ -111,7 +111,7 @@ block the UI: they write to an in-memory buffer and return. They do surface misu
 rather than hide it. On the React Native and Expo SDKs, reporting before `init()` is in
 flight or after `shutdown()`, or passing an invalid user id or tester name, throws
 synchronously into your call site so the mistake is visible; the Node.js relay rejects
-the same kinds of misuse from `reportUserBatch`. On the web SDK a failing call is
+the same kinds of misuse from its report calls. On the web SDK a failing call is
 logged to the console instead and never propagates into the page.
 
 ```typescript
@@ -127,17 +127,17 @@ Each event family has its own short guide:
 - [Item Economy](item-economy.md) | [Tutorial Tracking](onboarding.md) | [Marketing Campaign](install-campaign.md)
 - [Custom Events](custom-events.md)
 
-## 5. Respect player privacy
+## 5. Respect user privacy
 
 If your game needs explicit consent before sending data, turn on the consent gate and
-flip it when the player decides. On the React Native, Expo, and Node.js SDKs the gate
-is off by default; on the web SDK it is on by default, so pass
-`requirePlayerConsent: false` there where no consent requirement applies.
+flip it when the user decides. On the React Native and Expo SDKs the gate is off by
+default; on the web SDK it is on by default, so pass `requireUserConsent: false` there
+where no consent requirement applies. The Node.js SDK has no consent gate.
 
 ```typescript
-Keewano.init({ apiKey: '...', requirePlayerConsent: true });
+Keewano.init({ apiKey: '...', requireUserConsent: true });
 
-// later, once the player agrees / declines:
+// later, once the user agrees / declines:
 await Keewano.setUserConsent(true);
 ```
 

@@ -5,8 +5,13 @@
  * pass itself is the shared core loop, wired in the facade).
  */
 
-export type { PersistQueuedBatchesArgs, QueueObservers } from './types/batchQueue';
 export type {
+  PersistQueuedBatchesArgs,
+  QueueObservers,
+  ReadQueueSeedArgs,
+} from './types/batchQueue';
+export type {
+  AdoptableConsentArgs,
   AttachConsentSyncArgs,
   ConsentSyncDocumentLike,
   ConsentSyncWindowLike,
@@ -14,8 +19,10 @@ export type {
 export type {
   AttachExitFlushArgs,
   ExitFlushDocumentLike,
+  ExitFlushHandle,
   ExitFlushWindowLike,
 } from './types/exitFlush';
+export type { ConfirmExitSendArgs, DropHoldArgs, NoteExitSendArgs } from './types/exitHold';
 export type { RunPersistLoopArgs } from './types/persistLoop';
 export type {
   LockManagerLike,
@@ -30,7 +37,8 @@ export {
   queueObservers,
   readQueueSeed,
 } from './batchQueue';
-export { adoptRecordedConsentSync, attachConsentSync } from './consentSync';
+export { adoptRecordedConsentSync, adoptableConsent, attachConsentSync } from './consentSync';
 export { attachExitFlush } from './exitFlush';
+export { EXIT_HOLD, confirmExitSend, noteExitSend, sendLoopConsent } from './exitHold';
 export { runPersistLoop } from './persistLoop';
 export { SENDER_LOCK_NAME, runAsSingleSender } from './senderLock';

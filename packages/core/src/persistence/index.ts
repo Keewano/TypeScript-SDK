@@ -34,12 +34,18 @@ export type { SeedNextBatchNumArgs } from './types/seedBatchNum';
 export { UUID_SIZE } from './helpers/kfileHeader';
 
 /**
- * Suffix validity check. Re-exported (unlike the other filename
+ * Suffix validity check. Re-exported (unlike the format and parse
  * internals) so the send loop can reject a drifted discriminator at
  * startup with the exact rule `formatBatchFilename` enforces per
  * write, where the throw would be swallowed into a dropped batch.
  */
 export { isValidFilenameSuffix } from './helpers/batchFilename';
+
+/**
+ * The path `saveBatch` writes a batch to, for a caller that learns the
+ * batch was delivered by other means and deletes exactly that file.
+ */
+export { batchFilePath } from './helpers/batchFilename';
 
 export { deleteBatch, listBatches, loadBatch, saveBatch, totalBatchSize } from './kfile';
 export { reduceStorageSize } from './storageCap';

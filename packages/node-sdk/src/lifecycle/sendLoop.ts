@@ -3,10 +3,10 @@
  * batch-number state into the core `runSendLoop` and stashes the resulting
  * promise on the runtime so shutdown can await it.
  *
- * Relay specifics: the loop ships with `runtime.installId` set to the
- * project id from the API key (the backend requires a non-zero install
- * id), and consent is pinned to `NotRequired` so the gate always permits
- * the send (the server does not gate on end-user consent).
+ * Relay specifics: `K-InstallId` is resolved per batch (the end user's id
+ * for a user batch, the process install id otherwise, see
+ * `batchInstallId`), and consent is pinned to `NotRequired` so the gate
+ * always permits the send (the server does not gate on end-user consent).
  */
 
 import type { NodeRuntime } from '../types/runtime';
@@ -14,7 +14,7 @@ import type { NodeRuntime } from '../types/runtime';
 import { ConsentState, runSendLoop } from '@keewano/core';
 
 import { allocBatchNum } from '../runtime';
-import { BATCHES_DIR } from './helpers/constants';
+import { batchInstallId } from './helpers/installId';
 import { notifyPass } from './helpers/passTicker';
 
 /**
@@ -25,14 +25,15 @@ import { notifyPass } from './helpers/passTicker';
 function startSendLoop(runtime: NodeRuntime): void {
   runtime.sendLoopPromise = runSendLoop({
     storage: runtime.storage,
-    dispatcher: runtime.dispatcher,
+    dispatcher: runtime.loopDispatcher,
     endpoint: runtime.endpoint,
     apiKey: runtime.config.apiKey,
     installId: runtime.installId,
+    installIdForBatch: (batch) => batchInstallId({ batch, processInstallId: runtime.installId }),
     getConsent: () => ConsentState.NotRequired,
     getNextBatchNum: () => allocBatchNum(runtime),
     signal: runtime.sendLoopAbort.signal,
-    batchesDir: BATCHES_DIR,
+    batchesDir: runtime.batchesDir,
     /**
      * Every boundary, not only a completed ship pass: the drain gives up
      * on a queue that could not ship rather than waiting out its grace.

@@ -10,8 +10,9 @@
  * endpoint - Resolved ingress URL (config override or library default).
  * queueStorage - Durable event-queue adapter (IndexedDB by default;
  *   config override or in-memory fallback).
- * dataSessionId - 16-byte UUID, freshly generated on every init so
- *   each page load is a distinct session.
+ * dataSessionId - 16-byte UUID of the page session: kept across the
+ *   pages of one visit to the site in a tab, new for every other load
+ *   (see `session`).
  * consentState - Current GDPR / CCPA gate value.
  * sendLoopAbort - AbortController that stops the background send loop.
  * sendLoopPromise - Resolves when the send loop has exited (after
@@ -21,8 +22,12 @@
  * detachFns - Tracker cleanup callbacks; invoked best-effort on
  *   shutdown.
  * nextBatchNum - Monotonic counter for the next `.kwub` file's
- *   batchNum; seeded per init past the highest batchNum already in
- *   the queue so a reload cannot reuse a pending file's number.
+ *   batchNum. A new session seeds it past the highest batchNum already
+ *   in the queue so a reload cannot reuse a pending file's number; a
+ *   continuing session seeds it past every number the session
+ *   allocated on its earlier pages.
+ * session - The page session: its claim on the DataSessionId and the
+ *   tab record the counter is written through to.
  * batchFilenameSuffix - Per-session filename discriminator (first 8
  *   hex chars of the DataSessionId): two tabs sharing the origin
  *   queue seed the same batchNum and can cut within the same second,
@@ -56,14 +61,36 @@
  *   indistinguishable from a duplicate, so the exit path may not
  *   send before it flips. Only the elected tab's send loop sets it -
  *   a tab that never ships never learns the schema is known.
+ * lastSealed - The batches the latest persist sealed. While the
+ *   dispatcher reports a pending persist they are exactly the batches
+ *   whose storage writes have not landed yet, which a page leaving
+ *   right then journals with its tail; emptied once no persist is
+ *   pending.
+ * requestExitFlush - Runs the guarded exit flush now; a no-op until the
+ *   exit hook is attached.
+ * exitHolds - The exit sends of this page that are still held: hold key
+ *   to the time the send left, in epoch milliseconds. The send loop holds
+ *   the whole queue while one lasts (see `sendLoopConsent`).
+ * exitHoldWake - Timer that wakes the send loop when the current exit
+ *   hold ends; `undefined` until a hold is armed.
  */
 
-import type { Codec, ConsentState, KeewanoRuntime, StorageAdapter, Transport } from '@keewano/core';
+import type {
+  ConsentState,
+  EncodedBatch,
+  JsonCodec,
+  KEventDispatcher,
+  KeewanoRuntime,
+  StorageAdapter,
+  Transport,
+} from '@keewano/core';
 
 import type { WebKeewanoConfig } from './config';
 import type { WebIdentityStorageAdapter } from '../identity/identityStorageAdapter';
+import type { PageSession } from '../session/types/pageSession';
 
 interface WebSdkRuntime extends KeewanoRuntime {
+  dispatcher: KEventDispatcher;
   config: WebKeewanoConfig;
   endpoint: string;
   storage: WebIdentityStorageAdapter;
@@ -74,12 +101,17 @@ interface WebSdkRuntime extends KeewanoRuntime {
   sendLoopPromise: Promise<void> | null;
   detachFns: Array<() => void>;
   nextBatchNum: number;
+  session: PageSession;
   batchFilenameSuffix: string;
-  codec: Codec;
+  codec: JsonCodec;
   transport: Transport;
   exitSendSafe: boolean;
   exitSendStarted: boolean;
   customEventsRegistered: boolean;
+  lastSealed: readonly EncodedBatch[];
+  requestExitFlush: () => void;
+  exitHolds: Map<string, number>;
+  exitHoldWake: ReturnType<typeof setTimeout> | undefined;
 }
 
 export type { WebSdkRuntime };

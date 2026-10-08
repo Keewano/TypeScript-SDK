@@ -79,7 +79,7 @@ async function runSendLoop(args: RunSendLoopArgs): Promise<void> {
     dispatcher: args.dispatcher,
     endpoint: args.endpoint,
     apiKey: args.apiKey,
-    installId: args.installId,
+    installIdForBatch: args.installIdForBatch ?? (() => args.installId),
     getConsent: args.getConsent,
     getNextBatchNum: args.getNextBatchNum,
     signal: args.signal,
@@ -100,6 +100,7 @@ async function runSendLoop(args: RunSendLoopArgs): Promise<void> {
     onShipPass: args.onShipPass,
     onPassEnd: args.onPassEnd,
     onBatchesSealed: args.onBatchesSealed,
+    persist: args.persist,
   };
   /**
    * A codec/transport pair that disagree on the wire format would
@@ -547,13 +548,18 @@ async function persistSwappedBatch(args: PersistAccumulatedBatchArgs): Promise<b
 }
 
 /**
- * Loop-tick wrapper around {@link persistAccumulatedBatch}. The loop
- * supplies its own batch-num allocator via `ctx.getNextBatchNum` and
+ * Loop-tick wrapper around {@link persistAccumulatedBatch}, or around
+ * the host's `ctx.persist` when one is set. Without it the loop
+ * supplies its own batch-num allocator via `ctx.getNextBatchNum`. It
  * deliberately ignores the persist result: the loop's contract is
  * best-effort, so a failed save is accepted as lost and the next tick
  * retries against a fresh swap.
  */
 async function persistDispatcherSwap(ctx: LoopContext): Promise<void> {
+  if (ctx.persist !== undefined) {
+    await ctx.persist();
+    return;
+  }
   await persistAccumulatedBatch({
     storage: ctx.storage,
     dispatcher: ctx.dispatcher,
@@ -895,7 +901,7 @@ async function shipOneBatch(ctx: LoopContext, path: string): Promise<boolean> {
       ctx: {
         endpoint: ctx.endpoint,
         apiKey: ctx.apiKey,
-        installId: ctx.installId,
+        installId: ctx.installIdForBatch(record),
         testUser: ctx.dispatcher.pendingTestUserName,
         signal: ctx.signal,
         extraHeaders: ctx.extraHeaders,

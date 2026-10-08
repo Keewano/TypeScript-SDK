@@ -3,9 +3,9 @@
 # Node.js (Server Relay)
 
 The Node.js SDK reports Keewano analytics from a server, not a device. One process
-relays events on behalf of many end users: for each user you assemble a self-contained
-batch, tag it with that user's id, and the SDK ships it. The wire format is identical to
-the React Native SDK, so the same backend ingests both.
+relays events on behalf of many end users: every report names the user it is about, the
+SDK aggregates each user's events into batches tagged with that user's id, and ships them.
+The wire format is identical to the React Native SDK, so the same backend ingests both.
 
 It is the right fit for server-authoritative events - a purchase your backend validates,
 a subscription a billing webhook confirms, an item your economy service grants - that you
@@ -42,31 +42,71 @@ persistent location: the same one across restarts, a different one per service a
 replica.
 
 Unlike the device SDKs, `init` does nothing on its own - no environment burst, no
-background listeners. It only prepares the send loop. Every event is supplied later, per
-user, through `reportUserBatch`.
+background listeners. It only prepares the send loop and the per-user queues. Every event
+is supplied later, per user, through the report calls or `reportUserBatch`.
 
 ### Configuration
 
-| Option            | Type                                          | Default                 | What it does                                                                                                                                                                                                        |
-| ----------------- | --------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apiKey`          | `string`                                      | (required)              | Your project key, sent as the `K-Token` header.                                                                                                                                                                     |
-| `endpoint`        | `string`                                      | production URL          | Override the ingress URL. Useful for staging or self-host.                                                                                                                                                          |
-| `dataDir`         | `string`                                      | (required)              | Directory the default storage uses for on-disk batches. Required unless you supply `storage`, and ignored when you do. Must be private to this process - see [One `dataDir` = one process](#one-datadir--one-process). |
-| `storage`         | `StorageAdapter`                              | `NodeStorageAdapter`    | Custom storage backend; replaces the file-system default.                                                                                                                                                           |
-| `installId`       | `string`                                      | project id              | Override the relay install id (a 36-char hyphenated UUID). Defaults to the project id from the API key, which the backend requires to be non-zero.                                                                  |
-| `getExtraHeaders` | `() => Record<string,string> \| Promise<...>` | none                    | Extra HTTP headers on every request (for example an auth token for a proxy in front of staging). Resolved once per send cycle, so a short-lived token can refresh. Reserved `K-*` / `Content-*` headers always win. |
-| `customEventSet`  | `CustomEventSet`                              | none                    | Your generated custom-events schema. See [Custom Events](custom-events.md).                                                                                                                                         |
-| `shutdownGraceMs` | `number`                                      | `3000`                  | How long `shutdown` may spend shipping what is still queued. `0` skips that entirely and leaves the queue for the next run.                                                                                          |
+| Option            | Type                                          | Default              | What it does                                                                                                                                                                                                                                                                                                                   |
+| ----------------- | --------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `apiKey`          | `string`                                      | (required)           | Your project key, sent as the `K-Token` header.                                                                                                                                                                                                                                                                                |
+| `endpoint`        | `string`                                      | production URL       | Override the ingress URL. Useful for staging or self-host.                                                                                                                                                                                                                                                                     |
+| `dataDir`         | `string`                                      | (required)           | Directory the default storage uses for on-disk batches. Required unless you supply `storage` or set `persistent: false`; ignored when you supply `storage`. Belongs to one service; its processes and replicas may share it - see [Many processes, one `dataDir`](#many-processes-one-datadir).                                |
+| `storage`         | `StorageAdapter`                              | `NodeStorageAdapter` | Custom storage backend; replaces the file-system default. Gets the shared `keewano` root and no per-process directory: one adapter instance, one process.                                                                                                                                                                      |
+| `installId`       | `string`                                      | project id           | Override the process install id (a 36-char hyphenated UUID). Defaults to the project id from the API key. A batch that belongs to an end user ships that user's id as its install id, so this value reaches the wire only for a batch the process emits for itself.                                                            |
+| `getExtraHeaders` | `() => Record<string,string> \| Promise<...>` | none                 | Extra HTTP headers on every request (for example an auth token for a proxy in front of staging). Resolved once per send cycle, so a short-lived token can refresh. Reserved `K-*` / `Content-*` headers always win.                                                                                                            |
+| `customEventSet`  | `CustomEventSet`                              | none                 | Your generated custom-events schema. See [Custom Events](custom-events.md).                                                                                                                                                                                                                                                    |
+| `shutdownGraceMs` | `number`                                      | `3000`               | How long `shutdown` may spend shipping what is still queued. `0` skips that entirely and leaves the queue for the next run.                                                                                                                                                                                                    |
+| `maxUsers`        | `number`                                      | `10000`              | How many end users may hold an event queue at once. At the limit, the least recently active user's queue is sealed and shipped to make room. Bounds memory: at most `maxUsers` queues of 50 KB of events each.                                                                                                                 |
+| `userIdleMs`      | `number`                                      | `30000`              | How long a user may be silent before the queue is sealed, shipped and the user forgotten. The next event of that user opens a new data session numbered from 0. Checked four times per window (never more often than every 250 ms), so a seal lands within 1.25 windows, or the window plus 250 ms for windows under a second. |
+| `flushIntervalMs` | `number`                                      | `30000`              | How long an event may wait in a user's queue while the user stays active. When the oldest queued event reaches this age the queue is sealed and shipped, so a busy user's events are not held until the 50 KB cut. Checked on the same schedule as `userIdleMs`.                                                               |
+| `persistent`      | `boolean`                                     | `true`               | Set to `false` on a host whose disk does not outlive the process (a container without a volume): batches are kept in memory instead of on disk and no `dataDir` or `storage` is taken. See [No persistent disk](#no-persistent-disk).                                                                                          |
 
 > [!NOTE]
 > The Node SDK has no consent gate and no opt-out flags. Those belong to the device SDKs,
 > which capture user behaviour automatically; a relay only ships what you hand it per user.
 
-## 3. Report a user batch
+## 3. Report events for a user
 
-`reportUserBatch` is the one event-emitting call. You give it the end user's id and a
-`build` callback; the callback receives a reporter scoped to that user, and every event
-you emit through it lands in a single batch attributed to that user.
+Every report call names the end user it is about. The event joins that user's queue; the
+SDK aggregates a user's events into one batch and ships it when the user has been silent
+for `userIdleMs` (30 seconds by default), when the oldest queued event is `flushIntervalMs`
+old (also 30 seconds by default), when the batch reaches 50 KB, when the user is evicted to
+make room for others, or on `shutdown`.
+
+```typescript
+const userId = '11111111-1111-4111-8111-111111111111';
+
+Keewano.reportInAppPurchase({ userId, productName: 'gold_pack', price: { priceUsdCents: 499 } });
+Keewano.reportInAppPurchaseItemsGranted({
+  userId,
+  productName: 'gold_pack',
+  items: [{ name: 'gold', count: 1000 }],
+});
+Keewano.reportOnboardingMilestone({ userId, name: 'tutorial_done' });
+```
+
+The calls are synchronous and return nothing: the event is in the user's queue when they
+return. They throw for an invalid or empty `userId`, and before `init` has finished.
+
+### Sessions and memory
+
+A user's queue is one data session. It is created the first time the user is seen, its
+batches are numbered from 0, and it ends when the user is silent for `userIdleMs` or is
+evicted: the queue is sealed, shipped and forgotten. The next event of that user opens a
+new session, again numbered from 0, which is how the backend tells the two visits apart.
+
+At most `maxUsers` users (10000 by default) hold a queue at once; when a new user arrives
+at the limit, the least recently active user's queue is sealed and shipped to make room.
+A queue is sealed as soon as it holds 50 KB of events, so memory is bounded by
+`maxUsers` times 50 KB plus bookkeeping.
+
+### Flush a user now: `reportUserBatch`
+
+`reportUserBatch` collects the events of its `build` callback into the user's queue and
+seals that queue at once, including whatever the per-user calls had already queued for
+that user. Use it when a caller needs the batch on its way now - a webhook that must not
+wait for the idle window, or a script that reports and exits.
 
 ```typescript
 await Keewano.reportUserBatch({
@@ -81,13 +121,16 @@ await Keewano.reportUserBatch({
 });
 ```
 
-The promise resolves once the batch is persisted to disk; it ships on the next send-loop
+The promise resolves once the batch is persisted (on disk, or in memory with
+`persistent: false`); it ships on the next send-loop
 pass, which is woken immediately. If the batch cannot be written (disk full, permissions),
 the promise rejects and the events of that call are not queued - handle or log the
-rejection on your side. One exception: a batch large enough to split into multiple slices
-can fail mid-way with a leading subset already on disk; those slices will ship, so
-re-reporting the same events after a rejection can duplicate them on the server. An empty
-`build` (one that emits nothing) writes nothing and ships nothing.
+rejection on your side. One exception: a queue large enough to split into multiple
+batches can lose one batch to a failed write while the others land; those will ship, so
+re-reporting the same events after a rejection can duplicate them on the server. A
+`build` that throws leaves the events it already emitted in the user's queue, where they
+ship with the next seal. A `build` that emits nothing into an empty queue writes nothing
+and ships nothing.
 
 ### Identifying the user
 
@@ -139,8 +182,9 @@ Do any async work - load the data, validate the receipt - BEFORE the call, then 
 synchronously inside `build`.
 
 > [!NOTE]
-> Onboarding-milestone dedup is scoped per batch, so the same milestone reported for two
-> different users in separate calls never collides.
+> Onboarding-milestone dedup is scoped per user session (the lifetime of the user's
+> queue), so the same milestone reported for two different users never collides, and a
+> repeat for the same user within the session is numbered.
 
 ### Wrap it once
 
@@ -173,25 +217,27 @@ await trackPurchase(playerId, 'gold_pack', 499);
 
 `Keewano` is a process-wide singleton. Call `init` once in your entry point; every other
 module just imports `Keewano` (or your helper) and reports - no instance passing, no
-wiring. Concurrent `reportUserBatch` calls from different components are safe: each call
-assembles its own isolated batch.
+wiring. Reports for the same user from different components join that user's queue;
+different users never share a batch.
 
 Two rules keep components independent:
 
 - Do not call `reportUserBatch` from inside another call's `build` (it throws
   "nested call inside build"). If handler A triggers component B, let B report after A's
   `build` has returned.
-- One batch = one logical action of one user. Report per webhook / per action rather
-  than accumulating; batches are cheap.
+- Report per webhook / per action as events happen; the SDK aggregates each user's
+  events into batches on its own.
 
-Separate processes (microservices, pm2 cluster workers) each run their own `init` with
-their own `dataDir` - see [One `dataDir` = one process](#one-datadir--one-process).
+Separate processes (microservices, pm2 cluster workers) each run their own `init`; they may
+share one `dataDir` - see [Many processes, one `dataDir`](#many-processes-one-datadir).
 
 ## 4. What you can report
 
-The `user` reporter exposes the event families that make sense server-side. Each one
-behaves exactly as it does on the device SDKs - follow the linked guide and read
-`Keewano.reportX(...)` there as `user.reportX(...)` here.
+Every report takes the end user: `Keewano.reportX({ userId, ... })` directly, or
+`user.reportX(...)` inside a `reportUserBatch` build. Each one behaves exactly as it does
+on the device SDKs - follow the linked guide and add `userId` to the arguments; the calls
+that take a single string there take `{ userId, name }`, `{ userId, campaign }`,
+`{ userId, language }` and `{ userId, message }` here.
 
 | Method(s)                                                     | Guide                                           |
 | ------------------------------------------------------------- | ----------------------------------------------- |
@@ -248,31 +294,58 @@ implementation. The send loop retries on its own schedule and the store is bound
 a size cap. This is the same engine the device SDKs use - see
 [Offline Analytics](offline.md) for the full behaviour.
 
-### One `dataDir` = one process
+### No persistent disk
 
-> [!WARNING]
-> A `dataDir` must be owned by exactly ONE SDK process at a time. Never point two
-> processes - pm2 cluster instances, `cluster` workers, multiple containers sharing a
-> volume - at the same directory.
-
-The SDK assumes it is the only reader and writer under its `dataDir`. When two processes
-share one directory, each keeps its own batch counter, so they produce colliding file
-names and silently overwrite each other's batches; and a batch file both send loops can
-see is shipped by both, so the backend receives it twice.
-
-If you run multiple workers, give each one its own directory:
+On a host whose disk does not outlive the process - a Kubernetes pod without a volume, a
+container that is replaced rather than restarted - a `dataDir` would only cost writes.
+Pass `persistent: false` instead of a `dataDir` or `storage`:
 
 ```typescript
-// pm2 cluster mode: NODE_APP_INSTANCE is the per-worker index
-await Keewano.init({
-  apiKey: 'your-project-api-key',
-  dataDir: `/var/data/keewano/worker-${process.env.NODE_APP_INSTANCE ?? '0'}`,
+await Keewano.init({ apiKey: 'your-project-api-key', persistent: false });
+```
+
+Batches then wait in memory until shipped; the send loop, its retries and the size cap
+work exactly as with a disk. Two things follow. What the process has not shipped when it
+dies is gone, so keep `flushIntervalMs` within what you can afford to lose and call
+`shutdown` on the termination signal: Kubernetes sends SIGTERM and waits
+`terminationGracePeriodSeconds` (30 by default) before SIGKILL, so a handler like the one
+below, with `shutdownGraceMs` under that, ships everything still held. And memory is bounded
+by `maxUsers` queues of 50 KB plus the 50 MB cap on batches waiting to ship.
+
+```typescript
+process.on('SIGTERM', () => {
+  Keewano.shutdown().finally(() => process.exit(0));
 });
 ```
 
-Restarting the same single process is safe: on init the SDK resumes batch numbering
-after the highest number already in the directory, so a restart never overwrites or
-renumbers batches a previous run left behind.
+### Many processes, one `dataDir`
+
+The processes of one service - `cluster` workers, pm2 instances, replicas sharing a
+volume - may point at the same `dataDir`. Each process takes a directory of its own under
+it (`keewano/<host>-<pid>-<random>/`) and writes only there, so no file is ever shipped
+twice or overwritten by a neighbour. The directory carries a lock the process rewrites
+every 5 seconds. Every process also looks around every 15 seconds: a neighbouring
+directory whose owner is gone - its process no longer exists on this host, or its lock has
+not been rewritten for 30 seconds - is claimed with one atomic rename and its batches are
+shipped by the finder. A restart therefore picks up what the previous run left behind at
+once, and a crashed worker's batches leave with the next sweep of any live one. Batches an
+older version left directly under `keewano/` are picked up the same way. A clean
+`shutdown` removes the lock; the directory is unclaimed from then on and goes with the next
+sweep. The 50 MB cap on batches waiting to ship applies to each process directory.
+
+Two things to keep in mind. Directories of one service only: a batch carries its own user
+and project, so a process that finds another service's file would ship that service's
+users into its own project. And the 30-second silence rule assumes the processes sharing
+a `dataDir` agree on the time of day, which holds on one host and on hosts with
+synchronized clocks; a process paused for longer than that (a debugger, a frozen
+container) loses its directory to a neighbour, which ships what it held; the paused
+process starts a fresh directory when it resumes.
+
+Restarting a process is safe: on init the SDK adopts what the previous run left behind and
+resumes batch numbering after the highest number it finds, so a restart never overwrites or
+renumbers batches a previous run left behind. User sessions do not survive a restart: a
+user seen again afterwards starts a new session, numbered from 0 under a new file-name
+suffix, so the files of the old session are not overwritten either.
 
 ## 7. Shutting down
 
@@ -283,36 +356,41 @@ exit, call `shutdown` to stop the send loop and release resources:
 await Keewano.shutdown();
 ```
 
-Nothing is buffered in memory: each batch is already on disk by the time
-`reportUserBatch` resolves. What is on disk and not yet shipped gets one bounded chance
+`shutdown` first seals every user queue onto disk, so events reported through the
+per-user calls and still waiting for their idle window are not lost. What is on disk and
+not yet shipped gets one bounded chance
 to leave before the loop stops - `shutdown` waits up to `shutdownGraceMs` (3 seconds by
 default) for the queue to drain, and gives up early if a pass makes no progress, so an
 unreachable endpoint never stalls your exit. This matters most for a script or a job
 that reports and exits immediately: a long-lived server has a loop that would have
 shipped the batch anyway, but a one-shot process has no next run to sweep it.
 
-Whatever the grace does not cover stays on disk for the next run of the same `dataDir`.
-Set `shutdownGraceMs: 0` to skip the drain and exit at once.
+Whatever the grace does not cover stays on disk for the next run of the same `dataDir`;
+with `persistent: false` it is lost with the process. Set `shutdownGraceMs: 0` to skip the
+drain and exit at once.
 
-`Keewano.isReady()` returns `true` once `init` has installed the runtime. Calling
-`reportUserBatch` before that throws ("SDK not initialized"), so `await` your `init` call
-during process startup before reporting.
+`Keewano.isReady()` returns `true` once `init` has installed the runtime. Calling a
+report before that throws ("SDK not initialized"), so `await` your `init` call during
+process startup before reporting.
 
 Awaiting `init` is not on its own proof that the SDK started: it returns without starting
 the send loop when the `apiKey` is missing, empty, whitespace-only, or malformed
 (surrounding whitespace, control characters, or characters outside the ByteString range,
 any of which would fail the transport's header check on every attempt). Each of those
 logs the reason, and `isReady()` stays `false` - check it if a caller needs to know.
+`init` does reject when the `dataDir` cannot be written: its first write is the lock that
+marks this process's directory, and a directory without one would be taken by a
+neighbour's sweep while this process writes into it.
 
 ## How it differs from the device SDKs
 
-|              | React Native / Expo                         | Node.js                                              |
-| ------------ | ------------------------------------------- | ---------------------------------------------------- |
-| Model        | one device, one user                        | one process, many users                              |
-| Events       | mostly automatic (taps, screens, lifecycle) | explicit, per user, inside `build`                   |
-| Identity     | anonymous install id, then `setUserId`      | `userId` required per batch; install id = project id |
-| Consent gate | optional                                    | none                                                 |
-| Storage peer | `react-native-fs` / `expo-file-system`      | Node file system (built-in)                          |
+|              | React Native / Expo                         | Node.js                                                 |
+| ------------ | ------------------------------------------- | ------------------------------------------------------- |
+| Model        | one device, one user                        | one process, many users                                 |
+| Events       | mostly automatic (taps, screens, lifecycle) | explicit, per user                                      |
+| Identity     | anonymous install id, then `setUserId`      | `userId` required per batch; install id = the user's id |
+| Consent gate | optional                                    | none                                                    |
+| Storage peer | `react-native-fs` / `expo-file-system`      | Node file system (built-in)                             |
 
 ---
 

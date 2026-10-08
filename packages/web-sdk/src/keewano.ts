@@ -4,15 +4,20 @@
  * are logged and never propagate (or reject) into the host page.
  */
 
-import type { CustomEventDef, CustomEventSet, EncodedBatch, TransportResult } from '@keewano/core';
+import type { CustomEventDef, CustomEventSet, TransportResult } from '@keewano/core';
 
-import type { WarnIfConsentUnmovedArgs, WebKeewanoApi } from './types/keewano';
+import type {
+  SendBatchesAtExitArgs,
+  WarnIfConsentUnmovedArgs,
+  WebKeewanoApi,
+} from './types/keewano';
 import type { WebKeewanoConfig } from './types/config';
 import type { WebSdkRuntime } from './types/runtime';
 
 import {
   findCustomEventIdCollision,
   isCustomEventId,
+  CONSENT_FILENAME,
   ConsentState,
   CustomEventType,
   JsonCodec,
@@ -24,6 +29,7 @@ import {
   purgeRevokedData,
   deleteBatch,
   dropInMemoryBatches,
+  encodeConsentState,
   hasControlChar,
   isByteString,
   listBatches,
@@ -31,8 +37,8 @@ import {
   loadTestUserName,
   logError,
   markAsTestUser,
-  newUuid,
   uuidBytesToString,
+  resolveRequireUserConsent,
   reportABTestGroupAssignment,
   reportAdItemsGranted,
   reportAdOffered,
@@ -53,7 +59,6 @@ import {
   runSendLoop,
   setConsent as setConsentCore,
   setUserId,
-  uuidToBytes,
 } from '@keewano/core';
 
 import { guardAsync, guardSync } from './guard';
@@ -70,20 +75,38 @@ import {
   setInitPromise,
   setRuntime,
 } from './runtime';
-import { WEB_STORAGE_CAP_BYTES, selectWebStorageAdapter } from './storage';
+import { IndexedDbStorageAdapter, WEB_STORAGE_CAP_BYTES, selectWebStorageAdapter } from './storage';
 import {
   BATCHES_DIR,
   adoptRecordedConsentSync,
+  adoptableConsent,
   attachConsentSync,
   attachExitFlush,
   canSendAtExit,
+  confirmExitSend,
+  noteExitSend,
   persistQueuedBatches,
   queueObservers,
   readQueueSeed,
   runAsSingleSender,
   runPersistLoop,
+  sendLoopConsent,
 } from './delivery';
+import {
+  abortPageSession,
+  attachPageSession,
+  attachSessionReturn,
+  claimPageSession,
+  createSessionEnv,
+  ingestExitJournal,
+  journalExitTail,
+  purgeExitJournal,
+  rejoinExitJournal,
+  releaseSession,
+  writeSessionRecord,
+} from './session';
 import { attachEnvironmentTracker, attachTrackers, detachAllTrackers } from './trackerPipeline';
+import { stampNowOnDispatcher } from './trackers/stampNow';
 
 /**
  * Default host of the JSON ingestion API the browser SDK delivers to.
@@ -366,19 +389,21 @@ async function startInit(config: WebKeewanoConfig): Promise<void> {
    * events accumulate on the client but nothing ships until the host
    * signals `setUserConsent(true)`; a deny deletes the held data.
    */
-  const requirePlayerConsent = config.requirePlayerConsent ?? true;
+  const requireUserConsent = resolveRequireUserConsent({
+    requireUserConsent: config.requireUserConsent,
+    requirePlayerConsent: config.requirePlayerConsent,
+    fallback: true,
+  });
 
   const [identifiers, consentState, testUserName] = await Promise.all([
     loadAdoptedIdentifiers({ storage }),
-    loadOrInitConsentState({ storage, requirePlayerConsent }),
+    loadOrInitConsentState({
+      storage,
+      requireUserConsent,
+      readRecordedSync: () => storage.readRecordedConsentSync(),
+    }),
     loadTestUserName({ storage }),
   ]);
-  /**
-   * A fresh DataSessionId per page load (the tab plays the role a
-   * process launch plays on mobile). PENDING Q-W4: awaiting backend
-   * confirmation of the per-page-load data-session policy.
-   */
-  const dataSessionId = uuidToBytes(newUuid());
   const initialTimestamp = Math.floor(Date.now() / 1000);
   const customEventSet = sanitizeCustomEventSet(config.customEventSet);
   /**
@@ -390,92 +415,175 @@ async function startInit(config: WebKeewanoConfig): Promise<void> {
    * payload-type name on the wire.
    */
   const codec = new JsonCodec(customEventSet === undefined ? {} : { customEventSet });
-  const dispatcher = new KEventDispatcher({
-    installId: identifiers.installId,
-    userId: identifiers.userId,
-    dataSessionId,
-    initialTimestamp,
-    codec,
-  });
-  if (testUserName !== null) {
-    try {
-      dispatcher.markAsTestUser(testUserName);
-    } catch {
-      /** Persisted tester name was corrupted; ignore so init can complete. */
+  /**
+   * The DataSessionId is the tab's page session, kept across the pages
+   * of one visit to the site (the visit plays the role a process launch
+   * plays on mobile). It is resolved after the awaits above: the
+   * previous page releases the session on its `pagehide`, which the
+   * browser may still be running while this page loads. The claim waits
+   * for the origin's claim lock; reports made meanwhile wait in the
+   * pre-init queue and drain into the session it resolves.
+   */
+  const session = await claimPageSession({ env: createSessionEnv() });
+  try {
+    const dataSessionId = session.id;
+    const dispatcher = new KEventDispatcher({
+      installId: identifiers.installId,
+      userId: identifiers.userId,
+      dataSessionId,
+      initialTimestamp,
+      codec,
+    });
+    if (testUserName !== null) {
+      try {
+        dispatcher.markAsTestUser(testUserName);
+      } catch {
+        /** Persisted tester name was corrupted; ignore so init can complete. */
+      }
     }
+    if (customEventSet !== undefined) {
+      /** Stamp both buffers once; `resetForReuse()` preserves `customEventsVersion`. */
+      dispatcher.currentInBatch.customEventsVersion = customEventSet.version;
+      dispatcher.currentSendingBatch.customEventsVersion = customEventSet.version;
+    }
+    const sendLoopAbort = new AbortController();
+    /**
+     * Before the seed: the journaled tail of the page that just left
+     * carries its session's highest numbers, and a continuing session
+     * must number past it. Queued before this page persists anything,
+     * it also cannot land behind a later batch of its session.
+     */
+    await ingestExitJournal({
+      area: session.env.localStorage,
+      storage: queueStorage,
+      codec,
+      consentState,
+      dir: BATCHES_DIR,
+    });
+    /**
+     * Read the queue a prior page load left behind before the loop
+     * starts, so no allocation and no exit can race the read. It decides
+     * both where a continuing session's batch numbering resumes -
+     * restarting at 0 would reuse numbers its unsent files still carry -
+     * and whether this session may send at exit before its first ship
+     * pass has proved the queue drained.
+     */
+    const queueSeed = await readQueueSeed({
+      storage: queueStorage,
+      filenameSuffix: session.suffix,
+    });
+    const runtime: WebSdkRuntime = {
+      config,
+      endpoint,
+      storage,
+      queueStorage,
+      dispatcher,
+      installId: identifiers.installId,
+      userId: identifiers.userId,
+      dataSessionId,
+      consentState,
+      sendLoopAbort,
+      sendLoopPromise: null,
+      detachFns: [],
+      /**
+       * Every session numbers its own batches, so a new one starts at 0
+       * whatever other sessions have queued. A continuing session
+       * numbers past everything it allocated on its earlier pages: its
+       * own queued files, the tab record and the previous page's
+       * release. Seeding it from the whole queue would leave gaps from
+       * other tabs' sessions in its sequence.
+       */
+      nextBatchNum: session.continuing
+        ? Math.max(queueSeed.sessionNextBatchNum, session.claimNext)
+        : 0,
+      session,
+      batchFilenameSuffix: uuidBytesToString(dataSessionId).slice(0, 8),
+      codec,
+      transport: new RestTransport(),
+      exitSendSafe: queueSeed.queueEmpty,
+      exitSendStarted: false,
+      customEventsRegistered: false,
+      onboardingCounters: new Map<string, number>(),
+      preSdkInFlight: null,
+      customEventSet,
+      lastSealed: [],
+      requestExitFlush: () => undefined,
+      exitHolds: new Map<string, number>(),
+      exitHoldWake: undefined,
+    };
+    setRuntime(runtime);
+    /**
+     * The seed may have raised the count past the claim's, and an init
+     * that fails from here on releases the session from the tab record.
+     */
+    if (session.claimed) writeSessionRecord({ session, next: runtime.nextBatchNum });
+    /**
+     * Refuse collection at the dispatcher, not at the report layer: the
+     * auto-trackers hold the dispatcher directly, so a gate anywhere
+     * above them is one an ordinary button press walks straight past.
+     * Reading the state through a closure rather than copying it means
+     * the gate cannot fall out of step with the consent record.
+     */
+    dispatcher.setCollectionGate(() => consentGate(runtime.consentState) !== 'delete');
+    /**
+     * Wire ordering, mirroring the device SDKs:
+     *   1. the environment burst - the canonical session preamble the
+     *      server expects before anything else, so only the first page
+     *      of a session reports it;
+     *   2. the pre-init queue - host `report*` calls that happened
+     *      before init resolved, chronologically earlier than any
+     *      tracker output;
+     *   3. the live trackers and host plugins - a plugin may emit
+     *      synchronously on attach and those events must land after
+     *      the pre-init reports.
+     */
+    if (!session.continuing) attachEnvironmentTracker(runtime);
+    drainPreInitQueue();
+    /** Ahead of the trackers' own `pageshow` listeners; see attachSessionReturn. */
+    runtime.detachFns.push(attachSessionReturn({ runtime, onFork: startForkedSession }));
+    attachTrackers({ runtime, config });
+    /**
+     * After the trackers on purpose: same-phase listener order lets
+     * their pagehide/visibility teardown events reach the batch before
+     * the exit flush cuts it. Its detach rides the shared list, so
+     * shutdown removes it together with the trackers - before the
+     * shutdown flush takes over the end of the session.
+     */
+    const exitFlush = attachExitFlush({ flush: () => persistOnExit(runtime) });
+    runtime.requestExitFlush = exitFlush.flush;
+    runtime.detachFns.push(exitFlush.detach);
+    /**
+     * After the exit flush on purpose: the release on `pagehide` must
+     * carry every number the page allocated, and the journal takes what
+     * the exit flush could not make durable in time.
+     */
+    runtime.detachFns.push(
+      attachPageSession({
+        runtime,
+        onLeave: () => journalExitTail({ runtime, allocBatchNum: () => allocBatchNum(runtime) }),
+        onReturn: () => {
+          rejoinExitJournal({ runtime, dir: BATCHES_DIR }).catch(() => undefined);
+        },
+      }),
+    );
+    runtime.detachFns.push(attachConsentSync({ runtime }));
+    startSendLoop(runtime);
+  } catch (err: unknown) {
+    /** A claim left held would make the next page of the tab start a new session. */
+    abortPageSession(session);
+    throw err;
   }
-  if (customEventSet !== undefined) {
-    /** Stamp both buffers once; `resetForReuse()` preserves `customEventsVersion`. */
-    dispatcher.currentInBatch.customEventsVersion = customEventSet.version;
-    dispatcher.currentSendingBatch.customEventsVersion = customEventSet.version;
-  }
-  const sendLoopAbort = new AbortController();
-  /**
-   * Read the queue a prior page load left behind before the loop
-   * starts, so no allocation and no exit can race the read. It decides
-   * both where batch numbering resumes - restarting at 0 would reuse
-   * numbers unsent files still carry - and whether this session may
-   * send at exit before its first ship pass has proved the queue
-   * drained.
-   */
-  const queueSeed = await readQueueSeed(queueStorage);
-  const runtime: WebSdkRuntime = {
-    config,
-    endpoint,
-    storage,
-    queueStorage,
-    dispatcher,
-    installId: identifiers.installId,
-    userId: identifiers.userId,
-    dataSessionId,
-    consentState,
-    sendLoopAbort,
-    sendLoopPromise: null,
-    detachFns: [],
-    nextBatchNum: queueSeed.nextBatchNum,
-    batchFilenameSuffix: uuidBytesToString(dataSessionId).slice(0, 8),
-    codec,
-    transport: new RestTransport(),
-    exitSendSafe: queueSeed.queueEmpty,
-    exitSendStarted: false,
-    customEventsRegistered: false,
-    onboardingCounters: new Map<string, number>(),
-    preSdkInFlight: null,
-    customEventSet,
-  };
-  setRuntime(runtime);
-  /**
-   * Refuse collection at the dispatcher, not at the report layer: the
-   * auto-trackers hold the dispatcher directly, so a gate anywhere
-   * above them is one an ordinary button press walks straight past.
-   * Reading the state through a closure rather than copying it means
-   * the gate cannot fall out of step with the consent record.
-   */
-  dispatcher.setCollectionGate(() => consentGate(runtime.consentState) !== 'delete');
-  /**
-   * Wire ordering, mirroring the device SDKs:
-   *   1. the environment burst - the canonical session preamble the
-   *      server expects before anything else;
-   *   2. the pre-init queue - host `report*` calls that happened
-   *      before init resolved, chronologically earlier than any
-   *      tracker output;
-   *   3. the live trackers and host plugins - a plugin may emit
-   *      synchronously on attach and those events must land after
-   *      the pre-init reports.
-   */
+}
+
+/**
+ * Start the session a page back from the back/forward cache moved to:
+ * the environment burst, stamped now, as the first page of a session
+ * reports it. The counter keeps the 0 the fork set, as boot starts a
+ * new session's.
+ */
+async function startForkedSession(runtime: WebSdkRuntime): Promise<void> {
+  stampNowOnDispatcher(runtime.dispatcher);
   attachEnvironmentTracker(runtime);
-  drainPreInitQueue();
-  attachTrackers({ runtime, config });
-  /**
-   * After the trackers on purpose: same-phase listener order lets
-   * their pagehide/visibility teardown events reach the batch before
-   * the exit flush cuts it. Its detach rides the shared list, so
-   * shutdown removes it together with the trackers - before the
-   * shutdown flush takes over the end of the session.
-   */
-  runtime.detachFns.push(attachExitFlush({ flush: () => persistOnExit(runtime) }));
-  runtime.detachFns.push(attachConsentSync({ runtime }));
-  startSendLoop(runtime);
 }
 
 /**
@@ -499,9 +607,10 @@ async function startInit(config: WebKeewanoConfig): Promise<void> {
  * saw). When either fails this path persists only: the next visit
  * registers, then ships everything in order, losing nothing.
  *
- * When the send does run, nothing is deleted on its account: every
- * on-disk copy stays, and the next visit resends it under the same
- * batch number for the server to deduplicate. Denied sessions persist
+ * When the send does run, a copy is deleted on its account only once
+ * the server confirmed that batch to a page still alive to hear it;
+ * every other on-disk copy stays, and is resent under the same batch
+ * number for the server to deduplicate. Denied sessions persist
  * nothing and drop what is already buffered; sessions still awaiting
  * consent persist but send nothing. The dispatcher stays fully usable
  * afterwards - the page may come back from the bfcache and keep
@@ -527,18 +636,21 @@ async function persistOnExit(runtime: WebSdkRuntime): Promise<void> {
      * the withdrawal covers for as long as it exists.
      */
     dropInMemoryBatches({ dispatcher: runtime.dispatcher });
+    purgeExitJournal({ area: runtime.session.env.localStorage });
     return;
   }
   const sendNow = decision === 'send' && canSendAtExit(runtime);
   if (runtime.dispatcher.currentInBatch.byteSize() !== 0) {
-    await persistQueuedBatches({
+    const persisted: Promise<boolean> = persistQueuedBatches({
       runtime,
       onBatchesSealed: (batches) => {
         if (!sendNow) return;
         runtime.exitSendStarted = true;
-        sendBatchesAtExit(runtime, batches);
+        /** Read only once an answer arrives, by when the persist promise exists. */
+        sendBatchesAtExit({ runtime, batches, saved: () => persisted });
       },
     });
+    await persisted;
   }
   /**
    * Anything a previous failed pass left queued is still on disk. Wake
@@ -551,8 +663,8 @@ async function persistOnExit(runtime: WebSdkRuntime): Promise<void> {
    * Not after an exit send, though. {@link canSendAtExit} only allows
    * one when nothing else of this session is queued, so the disk then
    * holds exactly the batches just handed to the keep-alive requests -
-   * which are deliberately left there for the next visit and are not
-   * deleted on delivery. A tab that survives its own teardown would
+   * which are deliberately left there for the next visit until their
+   * delivery is confirmed. A tab that survives its own teardown would
    * wake the loop into shipping that same batch milliseconds later,
    * and a server deduplicating asynchronously counts both copies.
    */
@@ -581,11 +693,15 @@ async function persistOnExit(runtime: WebSdkRuntime): Promise<void> {
  * cookie rung, and a tab already hidden gets no further visibility
  * change. Failures are silent by contract: nothing here can act on an
  * error while the page is being torn down, and the persist that
- * follows is the safety net.
+ * follows is the safety net. Each batch the server confirms, to a page
+ * still alive to hear it, is handed to {@link confirmExitSend} on its
+ * own.
  */
-function sendBatchesAtExit(runtime: WebSdkRuntime, batches: readonly EncodedBatch[]): void {
+function sendBatchesAtExit({ runtime, batches, saved }: SendBatchesAtExitArgs): void {
   const sendSync = runtime.transport.sendSync;
   if (sendSync === undefined) return;
+  /** Read now: a back/forward-cache fork replaces it before the later sends and answers. */
+  const suffix = runtime.batchFilenameSuffix;
   const deliverInOrder = async (): Promise<void> => {
     for (const [index, batch] of batches.entries()) {
       adoptRecordedConsentSync(runtime);
@@ -596,11 +712,20 @@ function sendBatchesAtExit(runtime: WebSdkRuntime, batches: readonly EncodedBatc
         installId: runtime.installId,
         testUser: runtime.dispatcher.pendingTestUserName,
       };
+      const onDelivered = (): void => {
+        confirmExitSend({ runtime, batch, suffix, saved }).catch(() => undefined);
+      };
+      /** Stamped per send: the hold on a queued copy runs from the moment that copy left. */
       if (index === batches.length - 1) {
-        sendSync.call(runtime.transport, { batch, ctx });
+        if (sendSync.call(runtime.transport, { batch, ctx, onDelivered })) {
+          noteExitSend({ runtime, batch, suffix });
+        }
         return;
       }
-      if (!batchLanded(await runtime.transport.send({ batch, ctx }))) return;
+      noteExitSend({ runtime, batch, suffix });
+      const result = await runtime.transport.send({ batch, ctx });
+      if (result.kind === 'ok') onDelivered();
+      if (!batchLanded(result)) return;
     }
   };
   deliverInOrder().catch(() => undefined);
@@ -629,39 +754,49 @@ function batchLanded(result: TransportResult): boolean {
  */
 function startSendLoop(runtime: WebSdkRuntime): void {
   /** Conditional spread: `exactOptionalPropertyTypes` rejects an assigned `undefined`. */
+  const runLoop = (): Promise<void> =>
+    runSendLoop({
+      storage: runtime.queueStorage,
+      dispatcher: runtime.dispatcher,
+      endpoint: runtime.endpoint,
+      apiKey: runtime.config.apiKey,
+      installId: runtime.installId,
+      /** Pending while an exit-sent copy is held; see {@link sendLoopConsent}. */
+      getConsent: () => sendLoopConsent(getRuntime()),
+      getNextBatchNum: () => allocBatchNum(getRuntime()),
+      signal: runtime.sendLoopAbort.signal,
+      batchesDir: BATCHES_DIR,
+      /** The session and its suffix can change under a running loop; see attachSessionReturn. */
+      persist: () => persistQueuedBatches({ runtime }),
+      capBytes: WEB_STORAGE_CAP_BYTES,
+      codec: runtime.codec,
+      transport: runtime.transport,
+      customEventsRegistrar: new RestCustomEventsRegistrar(),
+      /** Queue bookkeeping for the exit path; see {@link queueObservers}. */
+      ...queueObservers(runtime),
+      ...(runtime.customEventSet === undefined ? {} : { customEventSet: runtime.customEventSet }),
+    });
   /**
-   * The loop runs behind the origin-wide sender election: one tab
-   * ships for everyone, the rest queue on the lock and inherit
-   * delivery when the holder closes. A tab that loses the election
-   * still drains its dispatcher to the queue on the same cadence
-   * (`runWhileQueued`), so a crash costs it nothing the elected tab
-   * cannot ship later. The same abort signal cancels a still-queued
-   * election on shutdown and stops whichever loop is running.
+   * Only a tab on the shared IndexedDB queue joins the origin-wide
+   * sender election: one tab ships for everyone, the rest queue on
+   * the lock and inherit delivery when the holder closes. A tab that
+   * loses the election still drains its dispatcher to the queue on
+   * the same cadence (`runWhileQueued`), so a crash costs it nothing
+   * the elected tab cannot ship later. A queue that fell back to
+   * memory is this tab's alone - no other tab can ship it - so the
+   * tab runs the send loop itself. The same abort signal cancels a
+   * still-queued election on shutdown and stops whichever loop is
+   * running.
    */
-  runtime.sendLoopPromise = runAsSingleSender({
-    signal: runtime.sendLoopAbort.signal,
-    runWhileQueued: ({ signal }) => runPersistLoop({ runtime, signal }),
-    runLoop: () =>
-      runSendLoop({
-        storage: runtime.queueStorage,
-        dispatcher: runtime.dispatcher,
-        endpoint: runtime.endpoint,
-        apiKey: runtime.config.apiKey,
-        installId: runtime.installId,
-        getConsent: () => getRuntime().consentState,
-        getNextBatchNum: () => allocBatchNum(getRuntime()),
-        signal: runtime.sendLoopAbort.signal,
-        batchesDir: BATCHES_DIR,
-        filenameSuffix: runtime.batchFilenameSuffix,
-        capBytes: WEB_STORAGE_CAP_BYTES,
-        codec: runtime.codec,
-        transport: runtime.transport,
-        customEventsRegistrar: new RestCustomEventsRegistrar(),
-        /** Queue bookkeeping for the exit path; see {@link queueObservers}. */
-        ...queueObservers(runtime),
-        ...(runtime.customEventSet === undefined ? {} : { customEventSet: runtime.customEventSet }),
-      }),
-  }).catch((err: unknown) => {
+  const loop =
+    runtime.queueStorage instanceof IndexedDbStorageAdapter
+      ? runAsSingleSender({
+          signal: runtime.sendLoopAbort.signal,
+          runWhileQueued: ({ signal }) => runPersistLoop({ runtime, signal }),
+          runLoop,
+        })
+      : runLoop();
+  runtime.sendLoopPromise = loop.catch((err: unknown) => {
     /**
      * The loop body catches every expected throw, so a rejection here
      * means the sender died for the rest of the session - it must be
@@ -719,6 +854,8 @@ async function performShutdown(): Promise<void> {
    * the dispatcher plus both buffers stay reachable until it fires.
    */
   runtime.dispatcher.cancelPendingWait();
+  /** Likewise a pending exit-hold wake, which would signal this dead dispatcher. */
+  clearTimeout(runtime.exitHoldWake);
   /**
    * Detach trackers BEFORE the final flush - the reverse of the
    * device SDKs, and deliberate: web trackers emit final events on
@@ -741,6 +878,8 @@ async function performShutdown(): Promise<void> {
   try {
     await flushOrDropOnShutdown(runtime);
   } finally {
+    /** After the final flush, so the release carries every number this page allocated. */
+    releaseSession({ session: runtime.session, next: runtime.nextBatchNum });
     clearRuntime();
   }
 }
@@ -765,6 +904,7 @@ async function flushOrDropOnShutdown(runtime: WebSdkRuntime): Promise<void> {
  * failure must not block shutdown; the next page load retries.
  */
 async function deleteQueuedBatches(runtime: WebSdkRuntime): Promise<void> {
+  purgeExitJournal({ area: runtime.session.env.localStorage });
   try {
     const files = await listBatches({ storage: runtime.queueStorage, dir: BATCHES_DIR });
     for (const file of files) {
@@ -785,41 +925,19 @@ function isReady(): boolean {
 }
 
 /**
- * Report a consent call that could not move the recorded decision.
- *
- * The record is one-shot, so a second call is a no-op by design. A
- * host wiring a "withdraw consent" control to this method would
- * otherwise get silence and ship a button that does nothing, which is
- * the one failure mode a consent API must not have. The guides say
- * the same thing, in the place people read after shipping rather than
- * before.
+ * Report a consent call that could not move the recorded decision: a
+ * grant where the configuration requires no consent, so there is no
+ * answer to record. A host wiring a consent control to this method
+ * would otherwise get silence.
  */
-/** Console-facing names of the recorded consent states, as the warning below spells them. */
-const CONSENT_STATE_NAME = {
-  [ConsentState.NotRequired]: 'not required',
-  [ConsentState.Pending]: 'pending',
-  [ConsentState.Granted]: 'granted',
-  [ConsentState.Denied]: 'denied',
-} as const;
 function warnIfConsentUnmoved({ granted, recorded }: WarnIfConsentUnmovedArgs): void {
   const requested = granted ? ConsentState.Granted : ConsentState.Denied;
   if (recorded === requested) return;
-  /**
-   * Pending is the one non-requested outcome that is NOT terminal: it
-   * means the transition did not land (the caller held a stale
-   * in-memory state over a Pending record), so "cannot be changed"
-   * would be false - the right move is to call again.
-   */
-  if (recorded === ConsentState.Pending) {
+  if (recorded === ConsentState.NotRequired) {
     console.warn(
-      'Keewano.setUserConsent: consent is still pending and this call did not take effect; call setUserConsent again.',
+      'Keewano.setUserConsent: consent is not required by this configuration; this call did nothing.',
     );
-    return;
   }
-  const state = CONSENT_STATE_NAME[recorded];
-  console.warn(
-    `Keewano.setUserConsent: consent is already recorded as ${state} and cannot be changed; this call did nothing. A withdrawal control must not be wired to this method alone - see the consent section of the browser guide.`,
-  );
 }
 
 /**
@@ -855,11 +973,32 @@ async function setUserConsent(granted: boolean): Promise<void> {
     console.error('Keewano.setUserConsent: no runtime; consent not recorded.');
     return;
   }
-  const next = await setConsentCore({
+  const recorded = await setConsentCore({
     storage: runtime.storage,
     current: runtime.consentState,
     granted,
   });
+  /**
+   * A Pending or NotRequired another tab's boot wrote over this tab's
+   * refusal (read before the storage event arrives, or on the cookie
+   * rung, where none ever does) must not reopen delivery here either.
+   */
+  const next = adoptableConsent({ held: runtime.consentState, recorded });
+  if (next !== recorded) {
+    /**
+     * Put the refusal back on record now: on the cookie rung no other
+     * trigger repairs it before this tab's next visibility change, and
+     * a page booting meanwhile would start Pending or sending.
+     */
+    try {
+      await runtime.storage.writeFile({
+        path: CONSENT_FILENAME,
+        bytes: encodeConsentState(next),
+      });
+    } catch (err: unknown) {
+      console.error('Keewano.setUserConsent: denial not re-recorded.', err);
+    }
+  }
   warnIfConsentUnmoved({ granted, recorded: next });
   runtime.consentState = next;
   /**

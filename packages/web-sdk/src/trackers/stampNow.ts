@@ -8,10 +8,17 @@
  */
 import type { KEventDispatcher } from '@keewano/core';
 
+import type { StampDateArgs } from './types/stampNow';
+
 const MS_PER_SECOND = 1000;
 
 function stampNowOnDispatcher(dispatcher: KEventDispatcher): void {
   dispatcher.setFrameTimestamp(Math.floor(Date.now() / MS_PER_SECOND));
 }
 
-export { stampNowOnDispatcher };
+/** Stamp with `date` instead: for an event reported after the moment it describes. */
+function stampDateOnDispatcher({ dispatcher, date }: StampDateArgs): void {
+  dispatcher.setFrameTimestamp(Math.floor(date.getTime() / MS_PER_SECOND));
+}
+
+export { stampDateOnDispatcher, stampNowOnDispatcher };

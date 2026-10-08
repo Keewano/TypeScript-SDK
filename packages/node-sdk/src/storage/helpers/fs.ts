@@ -9,7 +9,7 @@ import type { Stats } from 'node:fs';
 
 import type { IsErrnoArgs, NodeFsLike } from '../types/nodeStorageAdapter';
 
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 /**
@@ -26,6 +26,7 @@ const REAL_FS: NodeFsLike = {
   readdir: (path, options) => readdir(path, options),
   stat: (path) => stat(path),
   mkdir: (path, options) => mkdir(path, options),
+  rm: (path, options) => rm(path, options),
 };
 
 /** Narrow an unknown thrown value to a Node errno error with `code`. */

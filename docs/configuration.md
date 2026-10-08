@@ -16,13 +16,16 @@ Keewano.init({
 
 ## Core
 
-| Option                 | Type             | Default                               | What it does                                                                                                                                                                                                  |
-| ---------------------- | ---------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apiKey`               | `string`         | (required)                            | Your project key. The device SDKs send it as the `K-Token` header; the web SDK sends it as a query parameter, where it is visible in page source like any browser-side key.                                   |
-| `appVersion`           | `string`         | platform value (web SDK: `undefined`) | Web SDK only. Your application release version, reported as the app-launch event. A browser has no version to read, so pass it from your build; the device SDKs read it from the platform and take no option. |
-| `endpoint`             | `string`         | production URL                        | Override the ingress URL. Useful for staging or self-host. The web SDK expects an origin here (it appends its own API paths); the device SDKs expect the full ingress base.                                   |
-| `requirePlayerConsent` | `boolean`        | `false` (web SDK: `true`)             | Start behind a consent gate. See [Data Privacy](privacy.md).                                                                                                                                                  |
-| `customEventSet`       | `CustomEventSet` | none                                  | Your generated custom-events schema. See [Custom Events](custom-events.md).                                                                                                                                   |
+| Option               | Type             | Default                               | What it does                                                                                                                                                                                                  |
+| -------------------- | ---------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apiKey`             | `string`         | (required)                            | Your project key. The device SDKs send it as the `K-Token` header; the web SDK sends it as a query parameter, where it is visible in page source like any browser-side key.                                   |
+| `appVersion`         | `string`         | platform value (web SDK: `undefined`) | Web SDK only. Your application release version, reported as the app-launch event. A browser has no version to read, so pass it from your build; the device SDKs read it from the platform and take no option. |
+| `endpoint`           | `string`         | production URL                        | Override the ingress URL. Useful for staging or self-host. The web SDK expects an origin here (it appends its own API paths); the device SDKs expect the full ingress base.                                   |
+| `requireUserConsent` | `boolean`        | `false` (web SDK: `true`)             | Start behind a consent gate. See [Data Privacy](privacy.md).                                                                                                                                                  |
+| `customEventSet`     | `CustomEventSet` | none                                  | Your generated custom-events schema. See [Custom Events](custom-events.md).                                                                                                                                   |
+
+`requirePlayerConsent` is the former name of `requireUserConsent`. It still works, but it
+logs a deprecation warning. When you pass both, `requireUserConsent` wins and no warning is logged.
 
 ## Opt out of automatic tracking
 

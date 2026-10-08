@@ -1,0 +1,38 @@
+/**
+ * The clock behind "a silent user is sealed and forgotten" and "a busy
+ * user's events do not wait past the flush interval". The dispatcher
+ * only records when each user was last active and when its oldest
+ * queued event arrived; this interval asks it to act on both. One timer
+ * for every user, not one per user: ten thousand users would otherwise
+ * mean ten thousand timers re-armed on every event.
+ *
+ * The period is a quarter of the shorter window, never under 250 ms, so
+ * a seal lands at most 1.25 windows after it became due (the window
+ * plus 250 ms when the window is under a second). Unref'd: a host that
+ * is otherwise done must not be kept alive by analytics.
+ */
+
+import type { NodeRuntime } from '../types/runtime';
+
+const MIN_SWEEP_PERIOD_MS = 250;
+const SWEEPS_PER_WINDOW = 4;
+
+function startIdleSweep(runtime: NodeRuntime): void {
+  const window = Math.min(runtime.userIdleMs, runtime.flushIntervalMs);
+  const period = Math.max(MIN_SWEEP_PERIOD_MS, Math.floor(window / SWEEPS_PER_WINDOW));
+  const timer = setInterval(() => {
+    runtime.users.sealIdle(runtime.userIdleMs);
+    runtime.users.sealAged(runtime.flushIntervalMs);
+  }, period);
+  timer.unref();
+  runtime.idleSweep = timer;
+}
+
+function stopIdleSweep(runtime: NodeRuntime): void {
+  if (runtime.idleSweep !== null) {
+    clearInterval(runtime.idleSweep);
+    runtime.idleSweep = null;
+  }
+}
+
+export { startIdleSweep, stopIdleSweep };

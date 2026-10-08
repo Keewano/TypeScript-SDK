@@ -11,9 +11,9 @@
  *
  * `NotRequired` - Consent is not required for this build (e.g. the
  *   project disables GDPR gating). The send loop always proceeds.
- * `Pending` - Consent has not been answered yet. Initial state when
- *   `requirePlayerConsent` is on; batches stay on disk until the
- *   user grants or denies.
+ * `Pending` - Consent has not been answered yet. Re-derived from
+ *   `requireUserConsent` on every launch until the user decides;
+ *   batches stay on disk until the user grants or denies.
  * `Granted` - User granted consent. Send loop proceeds.
  * `Denied` - User denied consent. Batches are silently dropped
  *   without contacting the server.

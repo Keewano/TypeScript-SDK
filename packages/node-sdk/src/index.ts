@@ -3,9 +3,10 @@
  * `@keewano/core`.
  *
  * The SDK runs in relay mode: a single server process reports telemetry on
- * behalf of many end users. `Keewano.init({ apiKey })` boots it and
- * `Keewano.reportUserBatch({ userId, build })` emits one batch per end
- * user, with events produced through the reporter handed to `build`.
+ * behalf of many end users. `Keewano.init({ apiKey })` boots it; every
+ * `Keewano.report*({ userId, ... })` call queues an event for one end user,
+ * and `Keewano.reportUserBatch({ userId, build })` ships a user's queue at
+ * once, with events produced through the reporter handed to `build`.
  *
  * The package also exposes its persistence building block
  * (`NodeStorageAdapter`), re-exports the shared transport hook, and
@@ -14,8 +15,10 @@
  */
 
 export type {
+  AdTypeValue,
   CustomEventDef,
   CustomEventSet,
+  Item,
   ReportABTestGroupAssignmentArgs,
   ReportAdItemsGrantedArgs,
   ReportAdOfferedArgs,
@@ -30,7 +33,7 @@ export type {
   TransportFetch,
 } from '@keewano/core';
 
-export { configureTransportFetch } from '@keewano/core';
+export { AdType, configureTransportFetch } from '@keewano/core';
 
 export type { NodeKeewanoApi } from './keewano';
 
@@ -39,6 +42,15 @@ export { Keewano } from './keewano';
 export type { NodeKeewanoConfig } from './types/config';
 
 export type { ReportUserBatchArgs, UserReporter } from './types/relay';
+
+export type {
+  LogErrorArgs,
+  ReportGameLanguageArgs,
+  ReportInstallCampaignArgs,
+  ReportOnboardingMilestoneArgs,
+  UserId,
+  WithUserId,
+} from './types/report';
 
 export type { NodeFsLike, NodeStorageAdapterArgs } from './storage';
 

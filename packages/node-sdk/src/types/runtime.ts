@@ -5,39 +5,71 @@
  * lifecycle fields below. Produced by `Keewano.init`, cleared by
  * `Keewano.shutdown`.
  *
- * The relay SDK keeps no self-telemetry, so several base fields are inert:
- * `dispatcher` is an empty send-loop dispatcher that never accumulates
- * (every user's events go to a per-batch dispatcher inside
- * `reportUserBatch`); `installId` is the relay's project id (API-key claim,
- * `config.installId` override, or the all-zero server-relay marker),
- * shipped as `K-InstallId` on every batch and never persisted to disk;
- * `userId` is the all-zero "no user" marker; `onboardingCounters`
- * is swapped for a fresh per-batch map during each `reportUserBatch`.
+ * The relay SDK keeps no self-telemetry, so several base fields are inert
+ * or borrowed: `dispatcher` is the sink the shared `report*` functions
+ * write to, `loopDispatcher` between calls and the reporting user's
+ * queue while a call is on the stack; `installId` is the process install
+ * id (API-key claim, `config.installId` override, or the all-zero
+ * server-relay marker), sent as `K-InstallId` only for a batch that
+ * belongs to no end user (a user batch ships the user's id) and never
+ * persisted to disk; `userId` is the all-zero "no user" marker;
+ * `onboardingCounters` is swapped for the reporting user's own map
+ * while a call is on the stack.
  *
  * config - the caller-supplied config (re-init checks, send-loop wiring).
  * endpoint - resolved ingress URL (config override or library default).
  * shutdownGraceMs - how long teardown may spend shipping what is still
  *   queued; resolved once at init so exit reads a number, not a config.
- * dataSessionId - 16-byte UUID, freshly generated once per init and shared
- *   by every batch this process ships.
+ * dataSessionId - 16-byte UUID, freshly generated once per init, for a
+ *   batch the process emits for itself; a user batch carries the id of
+ *   the user's own session instead.
+ * loopDispatcher - the empty dispatcher that drives the send loop's wait
+ *   and wake; it never accumulates events.
+ * batchesDir - directory under the storage root this process writes its
+ *   batches to: its own one under the batches root with the default
+ *   storage, the batches root itself with a custom adapter or no disk.
+ * processDir - the lock and timers of that own directory; `null` with a
+ *   custom adapter or no disk.
+ * users - the per-user event queues, one data session each.
+ * userIdleMs - how long a user may be silent before the queue is sealed
+ *   and the user forgotten.
+ * flushIntervalMs - how long an event may wait in a queue while its user
+ *   stays active before the queue is sealed.
+ * idleSweep - the interval that applies `userIdleMs` and
+ *   `flushIntervalMs`; `null` once shutdown has stopped it.
+ * persistChain - tail of the chained writes of sealed user batches;
+ *   resolves to whether the latest write landed. Never rejects.
+ * pendingPersists - the chained writes that have not settled yet; a
+ *   caller that promised durability awaits the ones its own call started.
  * sendLoopAbort - AbortController that stops the background send loop on
  *   shutdown.
  * sendLoopPromise - resolves when the send loop has exited; `null` before
  *   the loop starts. Shutdown awaits it before clearing the runtime.
- * nextBatchNum - monotonic counter for the next `.kwub` file's batchNum;
- *   seeded at init from the highest on-disk batchNum + 1 (0 on a fresh
- *   dataDir) so a restart never reuses a number an unsent batch carries.
+ * nextBatchNum - monotonic counter for the next batch the process emits
+ *   for itself; seeded at init from the highest on-disk batchNum + 1 (0 on
+ *   a fresh dataDir) so a restart never reuses a number an unsent batch
+ *   carries. User batches number within their own session instead.
  */
 
-import type { KeewanoRuntime } from '@keewano/core';
+import type { KEventDispatcher, KMultiUserDispatcher, KeewanoRuntime } from '@keewano/core';
 
 import type { NodeKeewanoConfig } from './config';
+import type { ProcessDir } from './processDir';
 
 interface NodeRuntime extends KeewanoRuntime {
   config: NodeKeewanoConfig;
   endpoint: string;
   shutdownGraceMs: number;
   dataSessionId: Uint8Array;
+  batchesDir: string;
+  processDir: ProcessDir | null;
+  loopDispatcher: KEventDispatcher;
+  users: KMultiUserDispatcher;
+  userIdleMs: number;
+  flushIntervalMs: number;
+  idleSweep: ReturnType<typeof setInterval> | null;
+  persistChain: Promise<boolean>;
+  pendingPersists: Set<Promise<boolean>>;
   sendLoopAbort: AbortController;
   sendLoopPromise: Promise<void> | null;
   nextBatchNum: number;

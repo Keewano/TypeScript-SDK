@@ -2,10 +2,14 @@
  * Configuration accepted by `Keewano.init`.
  *
  * apiKey - Project-scoped secret sent as `K-Token`. Required.
- * requirePlayerConsent - Initial consent gate behaviour on a fresh
+ * requireUserConsent - Consent gate behaviour, applied on every
+ *   launch while the user has not granted or denied consent on this
  *   install. `true` -> `Pending` (events queue until the host calls
  *   `setUserConsent`); `false` -> `NotRequired` (events flow
  *   immediately). Defaults to `false`.
+ * requirePlayerConsent - Deprecated former name of
+ *   `requireUserConsent`. Still honoured, with a console warning, and
+ *   ignored when `requireUserConsent` is set.
  * endpoint - Override the default Keewano ingress URL. Useful for
  *   staging / self-host setups. Defaults to the production URL.
  * getExtraHeaders - Optional provider for extra HTTP headers attached
@@ -50,6 +54,7 @@ import type { PlatformAdapter } from './platformAdapter';
 
 interface KeewanoConfig {
   apiKey: string;
+  requireUserConsent?: boolean;
   requirePlayerConsent?: boolean;
   endpoint?: string;
   getExtraHeaders?: () => Record<string, string> | Promise<Record<string, string>>;

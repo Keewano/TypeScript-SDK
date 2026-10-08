@@ -24,7 +24,26 @@
 
 import type { NodeKeewanoApi } from './types/keewano';
 
-import { init, reportUserBatch, shutdown } from './lifecycle';
+import {
+  init,
+  logError,
+  reportABTestGroupAssignment,
+  reportAdItemsGranted,
+  reportAdOffered,
+  reportAdRevenue,
+  reportCustomEvent,
+  reportGameLanguage,
+  reportInAppPurchase,
+  reportInAppPurchaseItemsGranted,
+  reportInstallCampaign,
+  reportItemsExchange,
+  reportItemsReset,
+  reportOnboardingMilestone,
+  reportSubscriptionItemsGranted,
+  reportSubscriptionRevenue,
+  reportUserBatch,
+  shutdown,
+} from './lifecycle';
 import { isInitialized } from './runtime';
 
 /** `true` when {@link init} has installed the runtime and `shutdown` has not run since. */
@@ -42,6 +61,21 @@ const Keewano: NodeKeewanoApi = {
   shutdown,
   isReady,
   reportUserBatch,
+  reportOnboardingMilestone,
+  reportABTestGroupAssignment,
+  reportInAppPurchase,
+  reportInAppPurchaseItemsGranted,
+  reportAdOffered,
+  reportAdRevenue,
+  reportAdItemsGranted,
+  reportSubscriptionRevenue,
+  reportSubscriptionItemsGranted,
+  reportItemsExchange,
+  reportItemsReset,
+  reportInstallCampaign,
+  reportGameLanguage,
+  reportCustomEvent,
+  logError,
 };
 
 export type { NodeKeewanoApi } from './types/keewano';

@@ -10,7 +10,7 @@
  *   performs a final swap + save + abort + cleanup before resolving.
  */
 
-import type { KeewanoApi } from './types/keewano';
+import type { ApplyConsentArgs, KeewanoApi } from './types/keewano';
 import type { KeewanoConfig } from './types/config';
 import type { SdkRuntime } from './types/runtime';
 
@@ -34,6 +34,7 @@ import {
   newUuid,
   persistAccumulatedBatch,
   purgeRevokedData,
+  resolveRequireUserConsent,
   reportABTestGroupAssignment,
   reportAdItemsGranted,
   reportAdOffered,
@@ -220,7 +221,11 @@ async function startInit(config: KeewanoConfig): Promise<void> {
   const storage = config.storage ?? new BareRNStorageAdapter();
   const platform = config.platform ?? defaultPlatformAdapter();
   const endpoint = config.endpoint ?? KEEWANO_DEFAULT_BASE_URL;
-  const requirePlayerConsent = config.requirePlayerConsent ?? false;
+  const requireUserConsent = resolveRequireUserConsent({
+    requireUserConsent: config.requireUserConsent,
+    requirePlayerConsent: config.requirePlayerConsent,
+    fallback: false,
+  });
 
   /**
    * Identity, consent, and the QA test-user marker live on
@@ -229,7 +234,7 @@ async function startInit(config: KeewanoConfig): Promise<void> {
    */
   const [identifiers, consentState, testUserName] = await Promise.all([
     loadOrInitIdentifiers({ storage }),
-    loadOrInitConsentState({ storage, requirePlayerConsent }),
+    loadOrInitConsentState({ storage, requireUserConsent }),
     loadTestUserName({ storage }),
   ]);
   const dataSessionId = uuidToBytes(newUuid());
@@ -283,6 +288,8 @@ async function startInit(config: KeewanoConfig): Promise<void> {
     consentState,
     sendLoopAbort,
     sendLoopPromise: null,
+    consentOpChain: Promise.resolve(),
+    shuttingDown: false,
     detachFns: [],
     /**
      * Seeded from disk, not from zero: an app relaunched with unsent
@@ -332,13 +339,10 @@ async function startInit(config: KeewanoConfig): Promise<void> {
  * Stashes the resulting promise on `runtime.sendLoopPromise` so
  * `shutdown()` can await it before tearing down.
  *
- * Called from `startInit` on the original boot. The revoke path in
- * `setUserConsent` deliberately does NOT call this helper - the
- * loop is aborted and `sendLoopPromise` is nulled, but no fresh
- * loop is built (Denied is terminal under the current state
- * machine; restarting would just spin in the 'delete' branch and
- * would race a concurrent `shutdown()` that clears the runtime
- * between the revoke's await points).
+ * Called from `startInit` on the original boot, and from
+ * `applyConsent` when a grant follows a refusal, on a fresh
+ * controller: the refusal aborted the previous loop to cancel an
+ * in-flight send.
  *
  * Centralizing the loop config here means any future config knob
  * (idleMs, batchesPerCycle, capBytes) lands in one place and a
@@ -430,6 +434,21 @@ async function performShutdown(): Promise<void> {
     resetSceneCursor();
     return;
   }
+  /**
+   * Teardown joins the consent chain: a consent call queued before the
+   * shutdown finishes first, so the loop it may restart is aborted
+   * here, and one queued after it finds the runtime cleared and starts
+   * nothing.
+   */
+  runtime.shuttingDown = true;
+  const teardown = runtime.consentOpChain
+    .catch(() => undefined)
+    .then(() => teardownRuntime(runtime));
+  runtime.consentOpChain = teardown;
+  await teardown;
+}
+
+async function teardownRuntime(runtime: SdkRuntime): Promise<void> {
   runtime.sendLoopAbort.abort();
   if (runtime.sendLoopPromise !== null) {
     await runtime.sendLoopPromise;
@@ -562,6 +581,23 @@ async function setUserConsent(granted: boolean): Promise<void> {
   const pending = getInitPromise();
   if (pending !== null) await pending;
   const runtime = getRuntime();
+  if (runtime.shuttingDown) throw new Error('Keewano.setUserConsent: shutdown in progress');
+  /**
+   * One call at a time per runtime, and `shutdown` joins the same
+   * chain. Core serializes only the record; the abort, purge and
+   * restart in `applyConsent` would otherwise interleave: a grant
+   * finishing during a refusal's purge would restart the loop that the
+   * refusal then forgets, and the purge would wipe the events reported
+   * after that grant.
+   */
+  const op = runtime.consentOpChain
+    .catch(() => undefined)
+    .then(() => applyConsent({ runtime, granted }));
+  runtime.consentOpChain = op;
+  return op;
+}
+
+async function applyConsent({ runtime, granted }: ApplyConsentArgs): Promise<void> {
   const next = await setConsentCore({
     storage: runtime.storage,
     current: runtime.consentState,
@@ -580,11 +616,11 @@ async function setUserConsent(granted: boolean): Promise<void> {
    * until the next loop tick (up to `idleMs`) or until `shutdown()`.
    * Purge both layers AND abort the in-flight send the moment the
    * gate flips to `'delete'` so the privacy promise is observable
-   * as soon as the call returns. The loop is NOT restarted: `Denied`
-   * is terminal, so a fresh sender would only spin in the `'delete'`
-   * branch (see the note where `sendLoopPromise` is nulled below).
-   * Best-effort: reset throws cannot mask the disk cleanup; a disk
-   * failure is handled internally by `deleteQueuedBatches`.
+   * as soon as the call returns. The loop is not restarted here: with
+   * the gate at `'delete'` it would only spin; a later grant restarts
+   * it (below). Best-effort: reset throws cannot mask the disk
+   * cleanup; a disk failure is handled internally by
+   * `deleteQueuedBatches`.
    */
   if (consentGate(next) === 'delete') {
     /**
@@ -597,6 +633,12 @@ async function setUserConsent(granted: boolean): Promise<void> {
     if (runtime.sendLoopPromise !== null) {
       await runtime.sendLoopPromise;
     }
+    /**
+     * The aborted loop leaves its wait registered on the dispatcher;
+     * the loop a later grant builds would find it there and back off
+     * for a whole idle window before its first persist.
+     */
+    runtime.dispatcher.cancelPendingWait();
     try {
       await purgeRevokedData({
         dispatcher: runtime.dispatcher,
@@ -606,21 +648,27 @@ async function setUserConsent(granted: boolean): Promise<void> {
       /** Best-effort buffer reset; the disk delete inside the purge handles its own failures. */
     }
     /**
-     * Do NOT restart the loop here. `Denied` is terminal under the
-     * current consent state machine, so a restarted loop would just
-     * sit in the `'delete'` branch on every iteration with no real
-     * benefit. Restarting also creates a lifecycle race with
-     * `shutdown()`: between `await deleteQueuedBatches` and the
-     * sync replacement of `sendLoopAbort`, `shutdown()` can run
-     * (abort old loop, await its exit, flush, clearRuntime).
-     * Resuming setUserConsent would then build a fresh loop against
-     * a now-null `activeRuntime`; the loop's `() => getRuntime()`
-     * lookups would throw, `readConsentSafely` would catch and fall
-     * back to `'keep'`, and the loop would spin indefinitely with
-     * no abort signal ever firing. Null out `sendLoopPromise` so a
-     * subsequent `shutdown()` no-ops the await without restarting.
+     * Null out `sendLoopPromise` so a subsequent `shutdown()` no-ops
+     * the await, and so the grant path below can tell that the loop
+     * is gone.
      */
     runtime.sendLoopPromise = null;
+  }
+  /**
+   * A grant after a refusal finds the loop the refusal stopped. It is
+   * rebuilt on a fresh controller, as the aborted one cannot be reused.
+   * The runtime check and the start run in one synchronous step after
+   * the last await: a `shutdown()` that ran meanwhile has cleared the
+   * runtime, and a loop built against a cleared runtime would spin
+   * with no abort signal ever firing.
+   */
+  if (
+    consentGate(next) === 'send' &&
+    runtime.sendLoopPromise === null &&
+    getRuntimeOrNull() === runtime
+  ) {
+    runtime.sendLoopAbort = new AbortController();
+    startSendLoop(runtime);
   }
 }
 

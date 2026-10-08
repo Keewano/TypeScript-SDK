@@ -22,15 +22,19 @@
  * trackers' own teardown events reach the batch before the cut.
  * Completion is best-effort by design - nothing can await inside a
  * closing page.
+ *
+ * The same guarded flush is handed back for callers that must persist
+ * outside the two triggers (a pause reported after the hide that
+ * already flushed), so every exit-time persist shares one latch.
  */
-import type { AttachExitFlushArgs, ExitFlushWindowLike } from './types/exitFlush';
+import type { AttachExitFlushArgs, ExitFlushHandle, ExitFlushWindowLike } from './types/exitFlush';
 
 import { EVENT_TARGET_METHODS, probeGlobal } from '../probeGlobal';
 import { noopDetach } from '../trackers/noopDetach';
 
-function attachExitFlush(args: AttachExitFlushArgs): () => void {
+function attachExitFlush(args: AttachExitFlushArgs): ExitFlushHandle {
   const win = args.win ?? probeGlobal<ExitFlushWindowLike>({ methods: EVENT_TARGET_METHODS });
-  if (win === null) return noopDetach;
+  if (win === null) return { detach: noopDetach, flush: noopDetach };
 
   let inFlight = false;
   let pendingRerun = false;
@@ -65,7 +69,7 @@ function attachExitFlush(args: AttachExitFlushArgs): () => void {
   win.addEventListener('pagehide', runFlush);
   win.document?.addEventListener('visibilitychange', onVisibilityChange);
 
-  return () => {
+  const detach = (): void => {
     /** A queued follow-up must not outlive the hook: after detach the shutdown flush owns the tail of the session. */
     pendingRerun = false;
     try {
@@ -75,6 +79,7 @@ function attachExitFlush(args: AttachExitFlushArgs): () => void {
       /** Best-effort cleanup. */
     }
   };
+  return { detach, flush: runFlush };
 }
 
 export { attachExitFlush };

@@ -13,8 +13,8 @@
  * - `loadBatch` reads a single file and returns `null` on missing /
  *   corrupted contents. The reader never throws: a corrupted batch
  *   collapses into a `null` result so the send loop can skip it.
- * - `listBatches` enumerates the batch directory in `(endTime, batchNum)`
- *   order so the send loop walks chronologically.
+ * - `listBatches` enumerates the batch directory in ship order: by
+ *   `batchEndTime` across sessions, by `batchNum` inside one.
  * - `deleteBatch` removes a single file (idempotent via the adapter).
  * - `totalBatchSize` sums the sizes of valid batch files.
  *
@@ -99,9 +99,8 @@ async function loadBatch({ storage, path, codec }: LoadBatchArgs): Promise<Encod
 
 /**
  * Enumerate the batch directory and return one entry per file matching
- * `<digits>_<digits>.kwub`. Sorted ascending by `(batchEndTime,
- * batchNum)` so the caller can walk chronologically without an
- * intermediate sort step.
+ * `<digits>_<digits>.kwub`, in ship order (see {@link shipOrder}) so
+ * the caller can walk it without an intermediate sort step.
  *
  * Files whose `fileSize` query returns `null` (vanished between
  * listing and stat) OR rejects (present but unreadable - EACCES /
@@ -117,7 +116,7 @@ async function listBatches({ storage, dir }: ListBatchesArgs): Promise<BatchFile
    * parallel via `Promise.all`. Serial `await` in the loop would
    * pay the storage round-trip per entry; parallel keeps the wall-
    * clock close to a single round-trip even for hundreds of batches.
-   * Order is restored by the lexicographic sort below.
+   * Order is restored by the merge below.
    */
   const parsedEntries: {
     path: string;
@@ -170,13 +169,43 @@ async function listBatches({ storage, dir }: ListBatchesArgs): Promise<BatchFile
       ...(entry.filenameSuffix === undefined ? {} : { filenameSuffix: entry.filenameSuffix }),
     });
   }
-  out.sort((a, b) => {
-    if (a.batchEndTime !== b.batchEndTime) {
-      return a.batchEndTime - b.batchEndTime;
+  return orderForShipping(out);
+}
+
+/**
+ * Ship order: by `batchEndTime` across sessions, by `batchNum` inside
+ * one. The two disagree when a session's clock was set back between
+ * two of its cuts, and the server drops a batch of a session numbered
+ * below one it already accepted, so inside a session `batchNum` wins:
+ * a batch sorts by the latest `batchEndTime` at or before it in its
+ * session, which keeps it right behind the batch it follows. Files
+ * without a suffix carry no session in their name and sort by their
+ * own time.
+ */
+function orderForShipping(entries: BatchFileInfo[]): BatchFileInfo[] {
+  const shipTime = new Map<BatchFileInfo, number>();
+  const latestInSession = new Map<string, number>();
+  for (const entry of [...entries].sort((a, b) => a.batchNum - b.batchNum)) {
+    const suffix = entry.filenameSuffix;
+    if (suffix === undefined) {
+      shipTime.set(entry, entry.batchEndTime);
+      continue;
     }
-    return a.batchNum - b.batchNum;
+    const time = Math.max(entry.batchEndTime, latestInSession.get(suffix) ?? 0);
+    latestInSession.set(suffix, time);
+    shipTime.set(entry, time);
+  }
+  return entries.sort((a, b) => {
+    const byTime = (shipTime.get(a) ?? 0) - (shipTime.get(b) ?? 0);
+    if (byTime !== 0) return byTime;
+    if (a.batchNum !== b.batchNum) return a.batchNum - b.batchNum;
+    return compareSuffix(a.filenameSuffix ?? '', b.filenameSuffix ?? '');
   });
-  return out;
+}
+
+function compareSuffix(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
 }
 
 /**

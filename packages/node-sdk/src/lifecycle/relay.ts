@@ -1,19 +1,17 @@
 /**
  * Relay reporting for a server that sends telemetry on behalf of many end
- * users from a single process. `reportUserBatch` ships ONE batch tagged
- * with the given user's `K-Uid`, containing exactly the events emitted
- * inside `build` and NO in-stream `USER_ID_ASSIGNED` marker (the user is
- * fixed for the whole batch), so the server attributes the batch by its
- * batch-level user id alone.
+ * users from a single process. `reportUserBatch` collects the events of
+ * `build` into the given user's queue and seals that queue at once, so
+ * what the host just reported ships now rather than when the queue would
+ * have sealed on its own. The batch carries the user's id in its metadata
+ * and NO in-stream `USER_ID_ASSIGNED` marker (the user is fixed for the
+ * whole queue), so the server attributes it by its batch-level user id.
  *
- * Mechanism: events accumulate on a dedicated, throwaway dispatcher whose
- * user id is fixed at construction. For the duration of the synchronous
- * `build`, the runtime's `dispatcher` and `onboardingCounters` are swapped
- * to per-batch instances so the shared `report*` functions (which read the
- * active runtime) land their events here and dedup onboarding milestones
- * within this one user's batch only. Both are restored before this
- * returns. The finished batch is persisted and the send loop is signalled
- * so it ships promptly rather than waiting out its idle timer.
+ * Mechanism: `withUser` installs the user's sink as the runtime's
+ * dispatcher for the duration of the synchronous `build`, so the shared
+ * `report*` functions land their events in that queue and dedup onboarding
+ * milestones over that user's counters. The seal hands the batches to the
+ * persistence chain and the call resolves once they are on disk.
  *
  * The reporter handed to `build` is guarded by a per-build token: each
  * `reportUserBatch` call mints a fresh token, builds a reporter bound to
@@ -22,16 +20,13 @@
  * token against the active one, so a reporter used after `build` returns
  * (a captured reference, an `async` build that resumed past an `await`,
  * or a reporter from one build invoked inside ANOTHER user's build)
- * throws instead of silently writing into the wrong dispatcher.
+ * throws instead of silently writing into the wrong queue.
  */
 
 import type { ReportUserBatchArgs, UserReporter } from '../types/relay';
 
 import {
-  bigintToUuidBytes,
-  uuidToBytes,
   logError,
-  persistAccumulatedBatch,
   reportABTestGroupAssignment,
   reportAdItemsGranted,
   reportAdOffered,
@@ -48,15 +43,13 @@ import {
   reportSubscriptionRevenue,
 } from '@keewano/core';
 
-import { allocBatchNum, getRuntime } from '../runtime';
-import { buildDispatcher } from './build';
-import { BATCHES_DIR } from './helpers/constants';
+import { withUser } from './report';
 
 /**
  * Token of the currently-executing `build` window; `null` between builds.
  * A boolean gate is not enough here: a reporter captured in user A's
  * build and invoked synchronously inside user B's build would pass a
- * boolean check and write A's events into B's batch. Comparing the
+ * boolean check and write A's events into B's queue. Comparing the
  * reporter's own token against the active one rejects exactly that.
  */
 let activeBuildToken: symbol | null = null;
@@ -74,11 +67,11 @@ function isThenable(value: unknown): boolean {
  * Build the per-user emission surface for ONE `reportUserBatch` call.
  * Every method checks that the reporter's captured `token` is still the
  * active build token, then delegates to the shared core `report*`
- * function, which reads the active runtime that `reportUserBatch` has
- * swapped to the per-batch dispatcher. A reporter outlives its build only
- * as a dead handle: once the token is retired (or another build's token
- * is active), every method throws instead of emitting into a dispatcher
- * that belongs to nobody - or to somebody else.
+ * function, which reads the active runtime that `withUser` has pointed
+ * at the user's queue. A reporter outlives its build only as a dead
+ * handle: once the token is retired (or another build's token is
+ * active), every method throws instead of emitting into a queue that
+ * belongs to nobody - or to somebody else.
  */
 function createUserReporter(token: symbol): UserReporter {
   const guarded = <Args extends unknown[]>(
@@ -111,88 +104,82 @@ function createUserReporter(token: symbol): UserReporter {
 }
 
 /**
- * Emit a self-contained, single-user batch. Resolves once the batch is
- * durably persisted (it ships on the next send-loop pass, woken
- * immediately); an empty `build` writes nothing and resolves.
+ * Collect the events of `build` for one end user and ship them now.
+ * Resolves once the user's queue, including anything the per-user API
+ * had already queued for that user, is sealed and durably persisted; it
+ * ships on the next send-loop pass, woken immediately. A `build` that
+ * adds nothing to an empty queue writes nothing and resolves.
  *
  * @param args - See {@link ReportUserBatchArgs}.
  * @throws TypeError when a string `userId` is not a valid UUID.
  * @throws RangeError when a bigint `userId` is negative or exceeds uint64.
  * @throws Error when `userId` resolves to the all-zero id (nothing may ship
- *   under the empty "no user" id), when `build` is not synchronous, or when
- *   the batch could not be persisted (a storage write failed, so the
- *   events of this call are NOT queued and the caller must not assume
- *   delivery). On a batch large enough to split into multiple slices, a
- *   mid-way failure may leave a leading subset already on disk - those
- *   slices WILL ship, so re-reporting the same events after a rejection
- *   can duplicate them on the server.
+ *   under the empty "no user" id), when `build` throws or is not
+ *   synchronous (the events it appended before the throw or its first
+ *   `await` stay in the user's queue and ship with its next seal), or when
+ *   a batch this call sealed could not be persisted (a storage write
+ *   failed, so the caller must not assume delivery). On a queue large
+ *   enough to seal into several batches, a failed write drops that batch
+ *   while the others land - those WILL ship, so re-reporting the same
+ *   events after a rejection can duplicate them on the server.
  */
 async function reportUserBatch({ userId, build }: ReportUserBatchArgs): Promise<void> {
-  const runtime = getRuntime();
   /**
    * Reject a nested call before touching runtime state. A reportUserBatch
-   * invoked from inside another's `build` would otherwise restore the outer
-   * dispatcher and retire the outer token in its own finally, corrupting
-   * the outer build window.
+   * invoked from inside another's `build` would otherwise retire the outer
+   * token in its own finally, corrupting the outer build window.
    */
   if (activeBuildToken !== null) {
     throw new Error('reportUserBatch: nested call inside build');
   }
-  const userIdBytes = typeof userId === 'bigint' ? bigintToUuidBytes(userId) : uuidToBytes(userId);
-  if (userIdBytes.every((byte) => byte === 0)) {
-    throw new Error('reportUserBatch: userId is the empty UUID');
-  }
-  const dispatcher = buildDispatcher({
-    installId: runtime.installId,
-    userId: userIdBytes,
-    dataSessionId: runtime.dataSessionId,
-    customEventSet: runtime.customEventSet,
-  });
-  /**
-   * Swap the per-batch dispatcher and a fresh onboarding-counter map in for
-   * the synchronous `build`, then restore. The fresh counter map scopes
-   * onboarding-milestone dedup to this user's batch so two users' identical
-   * milestones do not collide on the shared map. An async `build` is
-   * rejected after restore (its post-`await` reporter calls would already
-   * be gated off by the retired build token).
-   */
-  const sharedDispatcher = runtime.dispatcher;
-  const sharedCounters = runtime.onboardingCounters;
-  runtime.dispatcher = dispatcher;
-  runtime.onboardingCounters = new Map<string, number>();
-  const buildToken = Symbol('reportUserBatch build');
-  activeBuildToken = buildToken;
-  let buildResult: unknown;
-  try {
-    buildResult = build(createUserReporter(buildToken));
-  } finally {
-    activeBuildToken = null;
-    runtime.dispatcher = sharedDispatcher;
-    runtime.onboardingCounters = sharedCounters;
-  }
-  if (isThenable(buildResult)) {
-    throw new Error('reportUserBatch: build must be synchronous');
-  }
-  if (dispatcher.currentInBatch.byteSize() === 0) {
-    return;
-  }
-  const persisted = await persistAccumulatedBatch({
-    storage: runtime.storage,
-    dispatcher,
-    dir: BATCHES_DIR,
-    allocBatchNum: () => allocBatchNum(runtime),
+  const persisted = withUser<Promise<boolean> | null>({
+    fnName: 'reportUserBatch',
+    userId,
+    run: ({ runtime, userIdBytes }) => {
+      /**
+       * Snapshot before `build`: a queue that crosses the cut threshold
+       * inside `build` seals itself right there, and that write belongs
+       * to this call as much as the explicit seal below does.
+       */
+      const alreadyPending = new Set(runtime.pendingPersists);
+      const buildToken = Symbol('reportUserBatch build');
+      activeBuildToken = buildToken;
+      let buildResult: unknown;
+      try {
+        buildResult = build(createUserReporter(buildToken));
+      } finally {
+        activeBuildToken = null;
+      }
+      if (isThenable(buildResult)) {
+        /**
+         * The refused promise is still the host's. Left unobserved, a
+         * rejection inside it surfaces as an unhandled rejection, which on
+         * Node's default settings ends the process over an analytics call;
+         * observe it, and say what was lost.
+         */
+        Promise.resolve(buildResult).catch((error: unknown) => {
+          console.error('reportUserBatch: async build rejected after it was refused.', error);
+        });
+        throw new Error('reportUserBatch: build must be synchronous');
+      }
+      /**
+       * A seal hands its batches to the persistence chain synchronously,
+       * so every write this call caused is pending by now, and none of
+       * them can have settled inside this synchronous frame.
+       */
+      runtime.users.sealUser(userIdBytes);
+      const mine = [...runtime.pendingPersists].filter((step) => !alreadyPending.has(step));
+      return mine.length === 0 ? null : Promise.all(mine).then((saved) => saved.every(Boolean));
+    },
   });
   /**
    * Durability is this API's contract: "resolved" means "on disk". A
-   * swallowed storage failure (disk full, permissions) would resolve the
-   * promise while the batch evaporated, so surface it as a rejection and
-   * skip the send-loop wake (there is nothing new to ship).
+   * swallowed storage failure would resolve the promise while the batch
+   * evaporated, so surface it as a rejection.
    */
-  if (!persisted) {
+  if (persisted !== null && !(await persisted)) {
     throw new Error('reportUserBatch: batch persistence failed');
   }
-  /** Wake the send loop so the batch ships now, not after the idle timeout. */
-  sharedDispatcher.signalSend();
 }
 
 export { reportUserBatch };

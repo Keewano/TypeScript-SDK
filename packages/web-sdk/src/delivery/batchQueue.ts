@@ -5,16 +5,24 @@
  * batches carry.
  *
  * Both facts are only correct while EVERY writer reports, so they are
- * assigned in this module alone: the facade's persists all run through
- * {@link persistQueuedBatches}, the send loop reports its own persists
- * and ship passes through {@link queueObservers}, and
- * {@link canSendAtExit} is the single read. A future flush path that
- * forgets the bookkeeping cannot compile its way past the wrapper.
+ * assigned in this module alone, with the one exception below: the
+ * facade's and the send loop's persists all run through
+ * {@link persistQueuedBatches}, the send loop reports its ship passes
+ * and pass ends through {@link queueObservers}, and
+ * {@link canSendAtExit} is the single read. A future flush path that forgets the bookkeeping cannot
+ * compile its way past the wrapper. The exception is the exit
+ * journal: it queues a page's tail outside both paths, so it lowers
+ * `exitSendSafe` itself.
  */
 
-import type { EncodedBatch, StorageAdapter } from '@keewano/core';
+import type { EncodedBatch } from '@keewano/core';
 
-import type { PersistQueuedBatchesArgs, QueueObservers, QueueSeed } from './types/batchQueue';
+import type {
+  PersistQueuedBatchesArgs,
+  QueueObservers,
+  QueueSeed,
+  ReadQueueSeedArgs,
+} from './types/batchQueue';
 import type { WebSdkRuntime } from '../types/runtime';
 
 import { listBatches, persistAccumulatedBatch } from '@keewano/core';
@@ -26,8 +34,8 @@ const BATCHES_DIR = 'keewano';
 
 /**
  * Read what a previous visit left behind, which decides two things at
- * once: where this session's batch numbering starts, and whether the
- * exit path may send at all.
+ * once: where a continuing session's batch numbering resumes, and
+ * whether the exit path may send at all.
  *
  * A listing failure must not fail boot, so it reports the numbering it
  * would have used for an empty queue - a same-second overwrite is the
@@ -35,30 +43,37 @@ const BATCHES_DIR = 'keewano';
  * a session that could not see the directory has no grounds to claim
  * nothing is waiting in it.
  */
-async function readQueueSeed(storage: StorageAdapter): Promise<QueueSeed> {
+async function readQueueSeed({ storage, filenameSuffix }: ReadQueueSeedArgs): Promise<QueueSeed> {
   try {
     const files = await listBatches({ storage, dir: BATCHES_DIR });
-    let maxBatchNum = -1;
+    let maxSessionBatchNum = -1;
     for (const file of files) {
-      if (file.batchNum > maxBatchNum) {
-        maxBatchNum = file.batchNum;
+      if (file.filenameSuffix === filenameSuffix && file.batchNum > maxSessionBatchNum) {
+        maxSessionBatchNum = file.batchNum;
       }
     }
-    return { nextBatchNum: maxBatchNum + 1, queueEmpty: files.length === 0 };
+    return {
+      sessionNextBatchNum: maxSessionBatchNum + 1,
+      queueEmpty: files.length === 0,
+    };
   } catch {
-    return { nextBatchNum: 0, queueEmpty: false };
+    return { sessionNextBatchNum: 0, queueEmpty: false };
   }
 }
 
 /**
  * Drain whatever the dispatcher accumulated into the queue, wired to
  * this session's storage, codec, batch numbering and filename suffix.
+ * It waits while a page back from the back/forward cache settles which
+ * session that is.
  *
  * @returns Core's persist result: `true` when every sealed slice
  *   landed on disk or there was nothing to persist.
  */
 function persistQueuedBatches(args: PersistQueuedBatchesArgs): Promise<boolean> {
   const { runtime } = args;
+  const { returning } = runtime.session;
+  if (returning !== null) return returning.then(() => persistQueuedBatches(args));
   return persistAccumulatedBatch({
     storage: runtime.queueStorage,
     dispatcher: runtime.dispatcher,
@@ -73,17 +88,26 @@ function persistQueuedBatches(args: PersistQueuedBatchesArgs): Promise<boolean> 
        * send below, whose delivery is never confirmed.
        */
       runtime.exitSendSafe = false;
+      runtime.lastSealed = batches;
       args.onBatchesSealed?.(batches);
     },
-  });
+  }).finally(() => releaseLastSealed(runtime));
+}
+
+/**
+ * Persists are serialized per dispatcher, and each one brackets its
+ * seal-to-save span with `notePersistStart` / `notePersistEnd`, so while
+ * a persist is pending `lastSealed` is exactly the batches still being
+ * written. Outside that span they are on disk and need no second copy.
+ */
+function releaseLastSealed(runtime: WebSdkRuntime): void {
+  if (!runtime.dispatcher.hasPendingPersist) runtime.lastSealed = [];
 }
 
 /** Queue observers for the send loop; see {@link QueueObservers}. */
 function queueObservers(runtime: WebSdkRuntime): QueueObservers {
   return {
-    onBatchesSealed: () => {
-      runtime.exitSendSafe = false;
-    },
+    onPassEnd: () => releaseLastSealed(runtime),
     onShipPass: ({ remaining }) => {
       /**
        * A ship pass runs only past the loop's registration gate, so a

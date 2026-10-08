@@ -29,7 +29,6 @@ import type { NodeRuntime } from '../types/runtime';
 
 import { listBatches } from '@keewano/core';
 
-import { BATCHES_DIR } from './helpers/constants';
 import { waitForPass } from './helpers/passTicker';
 import { within } from './helpers/within';
 
@@ -45,7 +44,7 @@ async function queuedNames(runtime: NodeRuntime, deadline: number): Promise<Set<
   if (remaining <= 0) return null;
   try {
     const listed = await within(
-      listBatches({ storage: runtime.storage, dir: BATCHES_DIR }),
+      listBatches({ storage: runtime.storage, dir: runtime.batchesDir }),
       remaining,
     );
     return listed === null ? null : new Set(listed.map((batch) => batch.path));
@@ -71,7 +70,7 @@ async function shipQueuedBeforeExit(runtime: NodeRuntime, graceMs: number): Prom
     const remaining = deadline - Date.now();
     if (remaining <= 0) return;
     const { passed, cancel } = waitForPass(runtime);
-    runtime.dispatcher.signalSend();
+    runtime.loopDispatcher.signalSend();
     try {
       /**
        * The whole remaining grace, deliberately. Capping a round at a

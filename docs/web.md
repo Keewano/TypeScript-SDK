@@ -35,6 +35,13 @@ Keewano.init({ apiKey: 'your-project-api-key' });
 
 There are no peer dependencies to add - the SDK uses the browser's own storage.
 
+The package ships an ES module build next to the CommonJS one. A bundler that targets the
+browser or honours the `module` condition (webpack, Vite, Rollup, esbuild, Parcel) gets the ES
+module build through the package `exports` map and can tree-shake it, so your bundle carries
+only the parts of the SDK you use. `require`, Node and server-side bundles get the CommonJS
+build. `@keewano/core` is an ordinary dependency resolved the same way, so your bundle holds
+one copy of it as long as nothing in your app `require()`s the SDK.
+
 ### Without a build step
 
 The package ships an IIFE bundle at a fixed path inside the published package, so any npm
@@ -95,7 +102,8 @@ by us:
   own bundler targets, not ours, because the SDK is compiled as part of your app.
 
 Either way, the one platform feature the SDK depends on is the **Web Locks API**, which
-elects a single sending tab per origin ([step 6](#6-many-tabs-one-sender)). Safari added
+elects a single sending tab per origin and lets pages claim a session one at a time
+([step 6](#6-many-tabs-one-sender)). Safari added
 it in 15.4, which is why the bundle targets that release; test for `navigator.locks` if
 you need to know whether some other browser you support has it.
 
@@ -131,7 +139,7 @@ session.
 | Option                      | Type                   | Default                   | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | --------------------------- | ---------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `apiKey`                    | `string`               | (required)                | Your project key. It travels as the `k-token` query parameter on the ingestion route - visible in page source like any browser-side key, so treat it as a public project identifier - while the custom-events registration routes take the same key as a `k-token` header instead, and their check route refuses it as a query parameter. An empty key, one with surrounding whitespace, or one carrying control characters or code points above `0xFF` is refused: `init` logs the reason and never starts the send loop. |
-| `requirePlayerConsent`      | `boolean`              | `true`                    | Start behind the consent gate. See [step 3](#3-consent-collect-and-hold-by-default).                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `requireUserConsent`        | `boolean`              | `true`                    | Start behind the consent gate. See [step 3](#3-consent-collect-and-hold-by-default).                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `appVersion`                | `string`               | `undefined`               | Your application release version, reported as the `APP_LAUNCH` payload. A browser has no such value to read, so pass it from your build (a bundler-injected constant, a git SHA). Anything that is not a non-empty string is ignored, and the value is truncated to 256 characters. This is your version, not the SDK version, which is reported separately on every request.                                                                                                                                              |
 | `endpoint`                  | `string`               | `https://api.keewano.com` | Ingestion host for staging or self-host setups. **Pass an origin**, not a full path: the browser SDK appends its own API paths. This differs from the device SDKs, whose base URL already includes their ingress path.                                                                                                                                                                                                                                                                                                     |
 | `storage`                   | `StorageAdapter`       | IndexedDB                 | Custom storage for the queued event batches. The default is IndexedDB, falling back to memory-only when the browser denies it. Identity and consent do not go through this adapter.                                                                                                                                                                                                                                                                                                                                        |
@@ -143,6 +151,9 @@ session.
 | `disableErrorTracking`      | `boolean`              | `false`                   | Turns off the uncaught-error and unhandled-rejection tracker.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `disableAppStateTracking`   | `boolean`              | `false`                   | Turns off the tab-visibility tracker.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `disableNetworkTracking`    | `boolean`              | `false`                   | Turns off the connectivity tracker.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+`requirePlayerConsent` is the former name of `requireUserConsent`. It still works, but it
+logs a deprecation warning. When you pass both, `requireUserConsent` wins and no warning is logged.
 
 Two options from the device SDKs do not exist here: there is no `platform` adapter (the
 session-start values are read from the browser and cannot be overridden) and no
@@ -157,7 +168,7 @@ since. See [Configuration](configuration.md) for the options shared with the oth
 
 ## 3. Consent: collect and hold by default
 
-On the web, `requirePlayerConsent` defaults to `true` - the opposite of the device SDKs.
+On the web, `requireUserConsent` defaults to `true` - the opposite of the device SDKs.
 A fresh origin therefore boots **Pending**: events are collected and held in browser
 storage from the first moment, and nothing is sent.
 
@@ -183,36 +194,44 @@ it queues like every other method.
 Where no consent requirement applies, opt out and events flow immediately:
 
 ```typescript
-Keewano.init({ apiKey: '...', requirePlayerConsent: false });
+Keewano.init({ apiKey: '...', requireUserConsent: false });
 ```
 
 > [!IMPORTANT]
-> The option is read only on the first visit to an origin. After that the recorded
-> decision wins and the option is ignored. The decision is also one-shot: once the
-> visitor has granted or denied, later `setUserConsent` calls are no-ops.
+> The option applies on every page load until the visitor decides. When a page passes
+> `false`, a visitor still Pending moves to Not required, and the events held so far are
+> sent. When a page passes `true` or omits the option, a visitor recorded as Not required
+> moves back to Pending. Use the same value on every page of the site: the last page
+> loaded sets the state for every open tab. Once the visitor has granted or denied, the
+> option never changes it; only a later `setUserConsent` call does.
 
 A decision made in one tab reaches the other open tabs of the same origin: they pick it
-up from the storage event, and re-read the record on every visibility change. See
+up from the storage event, and re-read the record on every visibility change. A page
+that loads while another tab records a decision reads the record again right before it
+writes its own state and keeps that decision; storage shared between tabs is not atomic,
+so a tiny window remains in which a decision can still be overwritten. See
 [Data Privacy](privacy.md) for the full consent model.
 
 ## 4. What is tracked automatically
 
-Every page load opens with a fixed session-start burst: app launch, platform, device
-type, OS, RAM, screen resolution, and system language. It always fires and has no
-opt-out. The values are coarse by design (a minimal user-agent read plus `navigator` and
-`screen`); RAM is `0` outside Chromium, and app launch carries whatever you pass as
-`appVersion`, or `undefined` when you pass nothing, because a browser has no application
-version to read.
+The first page of every session opens with a fixed session-start burst: app launch,
+platform, device type, OS, RAM, screen resolution, and system language. It always fires
+and has no opt-out. Later pages of the same session do not repeat it, so app launch and
+your `appVersion` are reported once per session. [Step 6](#6-many-tabs-one-sender)
+explains what a session is. The values are coarse by design (a minimal user-agent read plus
+`navigator` and `screen`); RAM is `0` outside Chromium, and app launch carries whatever
+you pass as `appVersion`, or `undefined` when you pass nothing, because a browser has no
+application version to read.
 
 On top of that:
 
-| Tracker         | Captures                                                                                                                                                                                                               | Turn off with               |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| Page navigation | `WINDOW_OPEN` / `WINDOW_CLOSE` for the initial page, `pushState` / `replaceState`, `popstate`, and `hashchange`. Only a change of the resolved name emits.                                                             | `disableNavigationTracking` |
-| Clicks          | one delegated listener on the document; reports when the clicked element or its nearest matching ancestor is a `button`, `[role="button"]`, `a`, `input[type="button"]`, or `input[type="submit"]` and is not disabled | `disableButtonTracking`     |
-| Errors          | uncaught errors and unhandled promise rejections                                                                                                                                                                       | `disableErrorTracking`      |
-| Tab visibility  | `APP_PAUSE` when the tab goes hidden, `APP_RESUME` when it comes back                                                                                                                                                  | `disableAppStateTracking`   |
-| Connectivity    | the browser's `online` / `offline` events; coming back online also wakes the send loop                                                                                                                                 | `disableNetworkTracking`    |
+| Tracker         | Captures                                                                                                                                                                                                                                                                 | Turn off with               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------- |
+| Page navigation | `WINDOW_OPEN` / `WINDOW_CLOSE` for the initial page, `pushState` / `replaceState`, `popstate`, and `hashchange`. Only a change of the resolved name emits.                                                                                                               | `disableNavigationTracking` |
+| Clicks          | one delegated listener on the document; reports when the clicked element or its nearest matching ancestor is a `button`, `[role="button"]`, `a`, `input[type="button"]`, or `input[type="submit"]` and is not disabled                                                   | `disableButtonTracking`     |
+| Errors          | uncaught errors and unhandled promise rejections                                                                                                                                                                                                                         | `disableErrorTracking`      |
+| Tab visibility  | `APP_PAUSE` when the page is hidden without being left (a switch to another tab or window, the browser going to the background), reported with the time it was hidden; `APP_RESUME` when it comes back. Moving between your pages and closing the page are not a pause.  | `disableAppStateTracking`   |
+| Connectivity    | `INTERNET_CONNECTED` once at the start of a session when the browser is online (nothing when it is offline). After that, `INTERNET_CONNECTED` / `INTERNET_DISCONNECTED` only on a change, also a change between your pages. Coming back online also wakes the send loop. | `disableNetworkTracking`    |
 
 ```typescript
 Keewano.init({ apiKey: '...', disableNetworkTracking: true });
@@ -266,8 +285,15 @@ What that means for your data:
 
 - **Nothing is lost by losing the election.** A queued tab still writes to storage on the
   same cadence, so a crash costs it no more than an elected tab.
-- **Each tab is its own session.** A fresh session id is minted per page load, so a
-  visitor with three tabs open produces three sessions.
+- **A session is one visit to your site in one tab.** The session id is kept across your
+  own pages, reloads and back/forward navigation. A new session starts when the visitor
+  arrives from another site, opens a bookmark or types the URL. It also starts when the
+  visitor duplicates the tab or opens a new one. It also starts when the next page loads,
+  or a closed tab is restored, more than two minutes after the previous page was left.
+  There is no idle timeout: time spent on a page never ends a session. A visitor with
+  three tabs open produces three sessions. A page that comes back from the back/forward
+  cache after a copy of its tab (a duplicate, or a window it opened) has taken over its
+  session starts a new session of its own, with the session-start burst.
 - **Order is preserved across tabs.** The elected tab ships the shared queue oldest-first,
   regardless of which tab wrote each batch.
 - **Some housekeeping only runs on the elected tab**: the storage-cap sweep, and the
@@ -277,6 +303,18 @@ What that means for your data:
   is missing, or refuses the request (some WebViews, a storage-partitioned iframe), the
   tab ships rather than going silent; a refused request also logs a warning. Two tabs can
   then send the same events; the backend deduplicates them.
+
+> [!NOTE]
+> Where the browser cannot tell that a page was reached from your site, a new session
+> starts: under a `no-referrer` referrer policy, through a `rel="noreferrer"` link, or
+> after a redirect through another origin. A page inside an iframe starts a new session on
+> every load. Going Back from another site within two minutes continues the earlier
+> session. Pages claim a session one at a time under a short Web Lock. A browser without
+> the Web Locks API has no such lock. There, two pages can claim the same session at the
+> same instant, for example a tab duplicated while it navigates. They can then give
+> different batches the same number. The backend keeps only one batch per number, so the
+> events in the other batch are lost. Both claims must happen at the same instant, so this
+> is rare.
 
 ## 7. When the page closes
 
@@ -292,13 +330,37 @@ It also tries to send those batches immediately, but only when both of these hol
 - your declared custom-event schema, if you passed one, is already registered.
 
 When either fails, the exit path persists only and the next visit ships everything in
-order. Nothing is deleted on the exit send's account: the stored copies stay, the next
-visit resends them, and the backend deduplicates the pair. Batches go out strictly in
-order, and only the last one uses the browser's keep-alive channel, which is the only
-request shape that survives page teardown.
+order. When the exit send does run, the stored copies stay in the queue, and the next
+visit resends them; the backend deduplicates the pair. A page that hears the backend
+confirm a batch deletes its copy (see below). Batches go out strictly in order, and
+only the last one uses the browser's keep-alive channel, which is the only request shape
+that survives page teardown.
 
-A page returning from the back/forward cache keeps working: the navigation tracker
-reopens the current window and reporting continues.
+The resend waits until 15 seconds after the exit send. This applies to the page that sent
+and to every other page of your origin. Two copies that reach the backend at the same
+moment can both be counted. Nothing else is shipped meanwhile, so no later batch
+overtakes the held one. If the keep-alive request was lost, the resend delivers it.
+
+A page that is only hidden (the visitor switched tabs or windows) is still alive when
+the backend answers, so it reads the answer instead: on a success it deletes the stored
+copy and releases the wait, and the batch is sent once. Any other answer, or none,
+leaves the copy for the resend. A page that is left never hears the answer.
+
+A write to IndexedDB started while the page closes may not finish, so on `pagehide` the
+SDK also writes the page's last batches (its closing `WINDOW_CLOSE`, and anything the
+tab-hidden flush was still writing) to `localStorage`, which completes before the page
+goes. They wait there until the next page of your origin loads, in any tab, and moves
+them into the queue ahead of its own batches. This exit journal holds at most 256K
+characters and 32 batches in total. Batches that do not fit are not journaled, so they
+can be lost. If the IndexedDB write of a journaled batch did finish, the batch can be
+sent twice, and the backend deduplicates the pair.
+
+A page returning from the back/forward cache keeps working: it rejoins its session,
+moves the batches it journaled on the way out into the queue, the navigation tracker
+reopens the current window and reporting continues. If another tab now holds its session,
+it starts a new session instead, so two pages never number batches of one session. Until
+it knows which session it reports under, it stores nothing; the wait is bounded and
+usually well under a second.
 
 If you do stop the SDK explicitly, `shutdown` detaches the trackers first (so the closing
 `WINDOW_CLOSE` still lands), then flushes what is in memory to storage:
@@ -335,13 +397,14 @@ Two browser specifics:
 
 ## 9. Where data is stored, and what clearing site data loses
 
-Everything the SDK keeps is first-party to your origin, spread across three mechanisms:
+Everything the SDK keeps is first-party to your origin, spread across four mechanisms:
 
-| Mechanism                 | Holds                                                                                                                                                                |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `localStorage`            | `keewano.identity` (the anonymous install id and the user id) and `keewano.consent` (the recorded decision)                                                          |
-| First-party cookies       | the same two names, written only when `localStorage` is unavailable or rejects the write. `Path=/`, `SameSite=Lax`, a 400-day `Max-Age`, and `Secure` on HTTPS pages |
-| IndexedDB (`keewano-sdk`) | the queue of not-yet-sent batches and the QA test-user marker                                                                                                        |
+| Mechanism                 | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `localStorage`            | `keewano.identity` (the anonymous install id and the user id). `keewano.consent` (the recorded decision). One `keewano.owner.<id>` per recent session: it says which page of the tab holds the session, or when the last page left and where its batch numbering stopped. It is swept a day after its last use. `keewano.exit.<batch>_<id>` entries (the exit journal): the last batches of a closed page, at most 256K characters in total. They are removed when a later page moves them into the queue, on a refusal or withdrawal, or when site data is cleared. `keewano.sent.<batch>_<id>` entries: the time when the SDK sent a batch as the page was hidden or closed. For 15 seconds after that, the batch is not resent. Each entry is removed when the backend confirms the batch to a page that is still open, or by a later check after the 15 seconds. |
+| `sessionStorage`          | `keewano.session` (the tab's session id, its next batch number and its last reported connectivity state). It is cleared when the tab closes. The browser restores it when it reopens the tab, but the session continues only if the tab comes back within two minutes of leaving.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| First-party cookies       | `keewano.identity` and `keewano.consent`, written only when `localStorage` is unavailable or rejects the write. `Path=/`, `SameSite=Lax`, a 400-day `Max-Age`, and `Secure` on HTTPS pages                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| IndexedDB (`keewano-sdk`) | the queue of not-yet-sent batches and the QA test-user marker                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 When neither `localStorage` nor cookies are available, the ids and the consent record live
 in memory for that page only. When IndexedDB is denied, the queue falls back to memory and
@@ -363,9 +426,9 @@ ingress. See [Data Privacy](privacy.md).
 The browser can also clear this data on its own, without the visitor asking it to.
 Safari's tracking prevention deletes **all script-writable storage** - `localStorage`,
 cookies written from JavaScript, and IndexedDB - after **seven days** without a
-first-party interaction with your site. Everything the SDK keeps sits in exactly those
-three mechanisms, so a Safari visitor who does not come back within a week returns to
-the same state as a cleared origin:
+first-party interaction with your site. Everything the SDK keeps beyond a single tab
+sits in exactly those three mechanisms, so a Safari visitor who does not come back within
+a week returns to the same state as a cleared origin:
 
 - they get a **new install id**, so a returning visitor is counted as a new anonymous
   user and their earlier activity does not join up with it;
@@ -393,7 +456,9 @@ dropped rather than retried forever; every other failure is retried. See
 
 | Symptom                                                             | Likely cause                                                                                                                                                                                                                                                          |
 | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Events are collected but nothing is ever sent                       | The consent gate is Pending, which is the default here. Call `Keewano.setUserConsent(true)`, or pass `requirePlayerConsent: false` where no consent requirement applies.                                                                                              |
+| Events are collected but nothing is ever sent                       | The consent gate is Pending, which is the default here. Call `Keewano.setUserConsent(true)`, or pass `requireUserConsent: false` where no consent requirement applies.                                                                                                |
+| Delivery starts and stops as the visitor moves between pages        | The pages pass different `requireUserConsent` values, and each page load re-applies its own to a visitor who has not decided. A page that omits the option uses the default `true`. Pass the same value on every page.                                                |
+| Every page starts a new session                                     | The SDK could not continue the session. Common causes: a `no-referrer` referrer policy or `rel="noreferrer"` links, a redirect through another origin, more than two minutes between leaving one page and loading the next, or the SDK running inside an iframe.      |
 | Delivery stopped completely right after adding `customEventSet`     | Schema registration is failing, and it gates everything. Check the console for a registration warning or a configuration error.                                                                                                                                       |
 | `Keewano.init: apiKey is empty` or `invalid apiKey` in the console  | The send loop never started. Check for surrounding whitespace, control characters, or non-Latin-1 characters in the key.                                                                                                                                              |
 | A console warning that IndexedDB is missing, unusable, or timed out | Private mode or blocked storage. The SDK keeps collecting, but the queue is memory-only and does not survive the page.                                                                                                                                                |
