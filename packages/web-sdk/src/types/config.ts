@@ -15,9 +15,8 @@
  *   collected and held on the client until the host calls
  *   `setUserConsent`; a grant ships the held data, a deny deletes it.
  *   `false` -> `NotRequired`: events flow immediately. Defaults to
- *   `true`: on the web, analytics is expected to stay silent until the
- *   visitor consents. Pass `false` only where no consent requirement
- *   applies.
+ *   `false`; pass `true` where the visitor must consent before
+ *   anything is sent.
  * requirePlayerConsent - Deprecated former name of
  *   `requireUserConsent`. Still honoured, with a console warning, and
  *   ignored when `requireUserConsent` is set.

@@ -1,6 +1,6 @@
 {
   "name": "@keewano/core",
-  "version": "1.3.0-207",
+  "version": "1.4.0",
   "description": "Platform-agnostic core for Keewano TypeScript SDK (encoding, dispatcher, transport, identity, types).",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

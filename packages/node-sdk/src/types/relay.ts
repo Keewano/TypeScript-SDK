@@ -1,5 +1,5 @@
 /**
- * Types for `reportUserBatch`, the ship-now entry point of the relay
+ * Types for `reportEntityBatch`, the ship-now entry point of the relay
  * SDK, and the reporter it hands its `build` callback.
  */
 
@@ -17,20 +17,20 @@ import type {
   ReportSubscriptionRevenueArgs,
 } from '@keewano/core';
 
-import type { UserId } from './report';
+import type { EntityId, UserId } from './report';
 
 /**
- * The per-user emission surface handed to a `reportUserBatch` build
+ * The per-entity emission surface handed to a `reportEntityBatch` build
  * callback. Every method appends to the one batch being assembled for the
- * current end user; there is no global "current user", so events can only
- * be produced through a reporter scoped to a specific user.
+ * current entity; there is no global "current entity", so events can only
+ * be produced through a reporter scoped to a specific entity.
  *
  * Mirrors the React Native report surface minus the UI-tracking methods
  * (button / window / scene), which are not meaningful on a headless
  * server, and minus identity / consent / lifecycle calls, which do not
- * belong inside a single user's batch.
+ * belong inside a single entity's batch.
  *
- * reportOnboardingMilestone - onboarding step with a per-user-session
+ * reportOnboardingMilestone - onboarding step with a per-entity-session
  *   dedup suffix (repeats become `name (#2)`, `name (#3)`, ...).
  * reportABTestGroupAssignment - experiment exposure (test name + single
  *   ASCII group letter).
@@ -41,12 +41,12 @@ import type { UserId } from './report';
  * reportSubscriptionRevenue / reportSubscriptionItemsGranted -
  *   subscription revenue and the items it granted.
  * reportItemsExchange / reportItemsReset - inventory mutations.
- * reportInstallCampaign - attribution campaign for this user.
- * reportGameLanguage - the user's in-game language.
+ * reportInstallCampaign - attribution campaign for this entity.
+ * reportGameLanguage - the entity's in-game language.
  * reportCustomEvent - a host-declared event from the init `customEventSet`.
- * logError - a free-form error string for this user.
+ * logError - a free-form error string for this entity.
  */
-interface UserReporter {
+interface EntityReporter {
   reportOnboardingMilestone(name: string): void;
   reportABTestGroupAssignment(args: ReportABTestGroupAssignmentArgs): void;
   reportInAppPurchase(args: ReportInAppPurchaseArgs): void;
@@ -65,23 +65,56 @@ interface UserReporter {
 }
 
 /**
- * Args for `reportUserBatch`.
+ * Args for `reportEntityBatch`.
  *
- * userId - end user this batch is attributed to: a 36-char hyphenated
+ * entityId - entity this batch is attributed to: a 36-char hyphenated
  *   UUID string, or a numeric (up to 64-bit) id as a `bigint` (packed
  *   into the last 8 bytes of the UUID as a uint64). Sets the batch-level
- *   `K-Uid` / `.kwub` UserId; required so nothing ships under the empty
- *   user.
- * build - synchronous callback that emits the user's events through the
- *   supplied {@link UserReporter}. It runs against the user's own queue,
+ *   `K-Uid` / `.kwub` UserId (the wire field keeps its name); required so
+ *   nothing ships under the all-zero id.
+ * build - synchronous callback that emits the entity's events through the
+ *   supplied {@link EntityReporter}. It runs against the entity's own queue,
  *   which is sealed as soon as it returns, so every event lands in that
- *   user's batch. It MUST stay synchronous: the queue is installed only
+ *   entity's batch. It MUST stay synchronous: the queue is installed only
  *   for the duration of the call, and a reporter used after it returns
  *   throws.
  */
+interface ReportEntityBatchArgs {
+  entityId: EntityId;
+  build: (reporter: EntityReporter) => void;
+}
+
+/**
+ * @deprecated Renamed to {@link EntityReporter}; this alias is kept so
+ * code written against the user names still compiles.
+ */
+type UserReporter = EntityReporter;
+
+/**
+ * @deprecated Renamed to {@link ReportEntityBatchArgs}, with `userId`
+ * renamed to `entityId`; the args of the deprecated `reportUserBatch`.
+ */
 interface ReportUserBatchArgs {
+  /** @deprecated Renamed to `entityId`, on `reportEntityBatch`. */
   userId: UserId;
   build: (reporter: UserReporter) => void;
 }
 
-export type { ReportUserBatchArgs, UserReporter };
+/**
+ * Args bag for `reportBatch`, the body both batch calls share.
+ *
+ * fnName - The public call, which names every error.
+ * args - That call's args bag, as the caller passed it.
+ */
+interface ReportBatchArgs {
+  fnName: string;
+  args: ReportEntityBatchArgs | ReportUserBatchArgs;
+}
+
+export type {
+  ReportBatchArgs,
+  ReportEntityBatchArgs,
+  EntityReporter,
+  ReportUserBatchArgs,
+  UserReporter,
+};

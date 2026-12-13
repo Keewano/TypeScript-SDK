@@ -1,16 +1,16 @@
 /**
- * The per-user reporting API. Every call names its end user; that
- * user's queue in `runtime.users` is installed as the runtime's
+ * The per-entity reporting API. Every call names its entity; that
+ * entity's queue in `runtime.entities` is installed as the runtime's
  * dispatcher for the duration of the synchronous call, so the shared
  * core `report*` functions (validation, encoding, the onboarding dedup
  * over the swapped-in counters) land the event in that queue and
  * nowhere else. Nothing is persisted here: a queue seals itself on
- * size, the idle sweep seals it on silence, and `reportUserBatch` or
+ * size, the idle sweep seals it on silence, and `reportEntityBatch` or
  * shutdown seal it on demand.
  */
 
 import type {
-  ActiveUser,
+  ActiveEntity,
   LogErrorArgs,
   ReportABTestGroupAssignmentArgs,
   ReportAdItemsGrantedArgs,
@@ -26,9 +26,9 @@ import type {
   ReportOnboardingMilestoneArgs,
   ReportSubscriptionItemsGrantedArgs,
   ReportSubscriptionRevenueArgs,
-  ResolveUserIdBytesArgs,
-  WithUserArgs,
-  WithUserId,
+  ResolveEntityIdBytesArgs,
+  WithEntityArgs,
+  WithEntity,
 } from '../types/report';
 
 import {
@@ -54,36 +54,51 @@ import {
 import { getRuntime } from '../runtime';
 
 /**
- * The 16 wire bytes of a user id.
+ * The 16 wire bytes of the entity a call named, as `entityId` or the
+ * deprecated `userId`. The errors name the key the caller used.
  *
+ * @throws Error when both keys are set: two ids for one call, and letting
+ *   either win would attribute the events to an entity nobody can tell
+ *   was meant.
+ * @throws Error when neither is set.
  * @throws TypeError when a string id is not a valid UUID.
  * @throws RangeError when a bigint id is negative or exceeds uint64.
- * @throws Error when the id resolves to the all-zero "no user" id.
+ * @throws Error when the id resolves to the all-zero "no entity" id.
  */
-function resolveUserIdBytes({ fnName, userId }: ResolveUserIdBytesArgs): Uint8Array {
-  const bytes = typeof userId === 'bigint' ? bigintToUuidBytes(userId) : uuidToBytes(userId);
+function resolveEntityIdBytes({ fnName, ref }: ResolveEntityIdBytesArgs): Uint8Array {
+  const { entityId, userId } = ref;
+  const hasEntityId = entityId !== undefined && entityId !== null;
+  const hasUserId = userId !== undefined && userId !== null;
+  if (hasEntityId && hasUserId) {
+    throw new Error(`${fnName}: pass entityId or the deprecated userId, not both`);
+  }
+  const id = hasEntityId ? entityId : userId;
+  if (id === undefined || id === null) {
+    throw new Error(`${fnName}: entityId (or the deprecated userId) is required`);
+  }
+  const bytes = typeof id === 'bigint' ? bigintToUuidBytes(id) : uuidToBytes(id);
   if (bytes.every((byte) => byte === 0)) {
-    throw new Error(`${fnName}: userId is the empty UUID`);
+    throw new Error(`${fnName}: ${hasEntityId ? 'entityId' : 'userId'} is the empty UUID`);
   }
   return bytes;
 }
 
 /**
- * Run `run` with the user's sink installed as the runtime dispatcher
- * and the user's onboarding counters as the runtime counters, restoring
+ * Run `run` with the entity's sink installed as the runtime dispatcher
+ * and the entity's onboarding counters as the runtime counters, restoring
  * both afterwards whatever happens. Synchronous on purpose: an await
- * inside would let another caller's events land in this user's queue.
+ * inside would let another caller's events land in this entity's queue.
  */
-function withUser<T>({ fnName, userId, run }: WithUserArgs<T>): T {
+function withEntity<T>({ fnName, ref, run }: WithEntityArgs<T>): T {
   const runtime = getRuntime();
-  const userIdBytes = resolveUserIdBytes({ fnName, userId });
-  const sink = runtime.users.forUser(userIdBytes);
+  const entityIdBytes = resolveEntityIdBytes({ fnName, ref });
+  const sink = runtime.entities.forUser(entityIdBytes);
   const previousDispatcher = runtime.dispatcher;
   const previousCounters = runtime.onboardingCounters;
   runtime.dispatcher = sink;
   runtime.onboardingCounters = sink.onboardingCounters;
   try {
-    const active: ActiveUser = { runtime, userIdBytes };
+    const active: ActiveEntity = { runtime, entityIdBytes };
     return run(active);
   } finally {
     runtime.dispatcher = previousDispatcher;
@@ -91,10 +106,14 @@ function withUser<T>({ fnName, userId, run }: WithUserArgs<T>): T {
   }
 }
 
-function reportOnboardingMilestone({ userId, name }: ReportOnboardingMilestoneArgs): void {
-  withUser({
+function reportOnboardingMilestone({
+  entityId,
+  userId,
+  name,
+}: ReportOnboardingMilestoneArgs): void {
+  withEntity({
     fnName: 'reportOnboardingMilestone',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportOnboardingMilestone(name);
     },
@@ -102,22 +121,27 @@ function reportOnboardingMilestone({ userId, name }: ReportOnboardingMilestoneAr
 }
 
 function reportABTestGroupAssignment({
+  entityId,
   userId,
   ...args
-}: WithUserId<ReportABTestGroupAssignmentArgs>): void {
-  withUser({
+}: WithEntity<ReportABTestGroupAssignmentArgs>): void {
+  withEntity({
     fnName: 'reportABTestGroupAssignment',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportABTestGroupAssignment(args);
     },
   });
 }
 
-function reportInAppPurchase({ userId, ...args }: WithUserId<ReportInAppPurchaseArgs>): void {
-  withUser({
+function reportInAppPurchase({
+  entityId,
+  userId,
+  ...args
+}: WithEntity<ReportInAppPurchaseArgs>): void {
+  withEntity({
     fnName: 'reportInAppPurchase',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportInAppPurchase(args);
     },
@@ -125,42 +149,47 @@ function reportInAppPurchase({ userId, ...args }: WithUserId<ReportInAppPurchase
 }
 
 function reportInAppPurchaseItemsGranted({
+  entityId,
   userId,
   ...args
-}: WithUserId<ReportInAppPurchaseItemsGrantedArgs>): void {
-  withUser({
+}: WithEntity<ReportInAppPurchaseItemsGrantedArgs>): void {
+  withEntity({
     fnName: 'reportInAppPurchaseItemsGranted',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportInAppPurchaseItemsGranted(args);
     },
   });
 }
 
-function reportAdOffered({ userId, ...args }: WithUserId<ReportAdOfferedArgs>): void {
-  withUser({
+function reportAdOffered({ entityId, userId, ...args }: WithEntity<ReportAdOfferedArgs>): void {
+  withEntity({
     fnName: 'reportAdOffered',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportAdOffered(args);
     },
   });
 }
 
-function reportAdRevenue({ userId, ...args }: WithUserId<ReportAdRevenueArgs>): void {
-  withUser({
+function reportAdRevenue({ entityId, userId, ...args }: WithEntity<ReportAdRevenueArgs>): void {
+  withEntity({
     fnName: 'reportAdRevenue',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportAdRevenue(args);
     },
   });
 }
 
-function reportAdItemsGranted({ userId, ...args }: WithUserId<ReportAdItemsGrantedArgs>): void {
-  withUser({
+function reportAdItemsGranted({
+  entityId,
+  userId,
+  ...args
+}: WithEntity<ReportAdItemsGrantedArgs>): void {
+  withEntity({
     fnName: 'reportAdItemsGranted',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportAdItemsGranted(args);
     },
@@ -168,12 +197,13 @@ function reportAdItemsGranted({ userId, ...args }: WithUserId<ReportAdItemsGrant
 }
 
 function reportSubscriptionRevenue({
+  entityId,
   userId,
   ...args
-}: WithUserId<ReportSubscriptionRevenueArgs>): void {
-  withUser({
+}: WithEntity<ReportSubscriptionRevenueArgs>): void {
+  withEntity({
     fnName: 'reportSubscriptionRevenue',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportSubscriptionRevenue(args);
     },
@@ -181,72 +211,77 @@ function reportSubscriptionRevenue({
 }
 
 function reportSubscriptionItemsGranted({
+  entityId,
   userId,
   ...args
-}: WithUserId<ReportSubscriptionItemsGrantedArgs>): void {
-  withUser({
+}: WithEntity<ReportSubscriptionItemsGrantedArgs>): void {
+  withEntity({
     fnName: 'reportSubscriptionItemsGranted',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportSubscriptionItemsGranted(args);
     },
   });
 }
 
-function reportItemsExchange({ userId, ...args }: WithUserId<ReportItemsExchangeArgs>): void {
-  withUser({
+function reportItemsExchange({
+  entityId,
+  userId,
+  ...args
+}: WithEntity<ReportItemsExchangeArgs>): void {
+  withEntity({
     fnName: 'reportItemsExchange',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportItemsExchange(args);
     },
   });
 }
 
-function reportItemsReset({ userId, ...args }: WithUserId<ReportItemsResetArgs>): void {
-  withUser({
+function reportItemsReset({ entityId, userId, ...args }: WithEntity<ReportItemsResetArgs>): void {
+  withEntity({
     fnName: 'reportItemsReset',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportItemsReset(args);
     },
   });
 }
 
-function reportInstallCampaign({ userId, campaign }: ReportInstallCampaignArgs): void {
-  withUser({
+function reportInstallCampaign({ entityId, userId, campaign }: ReportInstallCampaignArgs): void {
+  withEntity({
     fnName: 'reportInstallCampaign',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportInstallCampaign(campaign);
     },
   });
 }
 
-function reportGameLanguage({ userId, language }: ReportGameLanguageArgs): void {
-  withUser({
+function reportGameLanguage({ entityId, userId, language }: ReportGameLanguageArgs): void {
+  withEntity({
     fnName: 'reportGameLanguage',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportGameLanguage(language);
     },
   });
 }
 
-function reportCustomEvent({ userId, ...args }: WithUserId<ReportCustomEventArgs>): void {
-  withUser({
+function reportCustomEvent({ entityId, userId, ...args }: WithEntity<ReportCustomEventArgs>): void {
+  withEntity({
     fnName: 'reportCustomEvent',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreReportCustomEvent(args);
     },
   });
 }
 
-function logError({ userId, message }: LogErrorArgs): void {
-  withUser({
+function logError({ entityId, userId, message }: LogErrorArgs): void {
+  withEntity({
     fnName: 'logError',
-    userId,
+    ref: { entityId, userId },
     run: () => {
       coreLogError(message);
     },
@@ -269,5 +304,5 @@ export {
   reportOnboardingMilestone,
   reportSubscriptionItemsGranted,
   reportSubscriptionRevenue,
-  withUser,
+  withEntity,
 };

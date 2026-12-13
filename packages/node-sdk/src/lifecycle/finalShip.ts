@@ -1,7 +1,7 @@
 /**
  * The last chance the queue gets to leave.
  *
- * Reporting is not delivery: `reportUserBatch` resolves once the batch
+ * Reporting is not delivery: `reportEntityBatch` resolves once the batch
  * is on disk, and the loop ships on its own cadence. A long-lived server
  * never notices, because the loop outlives every batch. A script, a cron
  * job or a serverless invocation calls `shutdown()` right after
@@ -54,13 +54,29 @@ async function queuedNames(runtime: NodeRuntime, deadline: number): Promise<Set<
 }
 
 /**
+ * Wait out a throttle that ends before `deadline`.
+ *
+ * @returns Whether the drain should run another round: `true` once a
+ *   throttle that ends in time has passed, `false` when none holds or it
+ *   outlasts the deadline - waiting for it would only spend the grace.
+ */
+async function waitOutThrottle(throttledForMs: number | null, deadline: number): Promise<boolean> {
+  if (throttledForMs === null || throttledForMs <= 0) return false;
+  if (Date.now() + throttledForMs >= deadline) return false;
+  await new Promise((resolve) => setTimeout(resolve, throttledForMs));
+  return true;
+}
+
+/**
  * Ship what is queued, within `graceMs`.
  *
  * Returns when every batch it started with is gone, when a round takes
- * none of them (a refused or unreachable server, or a loop that is not
- * shipping), when the queue becomes unreadable, or at the deadline. A
- * grace of 0 returns immediately, which is the behaviour that shipped
- * before this existed.
+ * none of them (a refused or unreachable server, a loop that is not
+ * shipping, or a throttle that outlasts the deadline), when the queue
+ * becomes unreadable, or at the deadline. A throttle that ends before
+ * the deadline is waited out and followed by another round. A grace of
+ * 0 returns immediately, which is the behaviour that shipped before
+ * this existed.
  */
 async function shipQueuedBeforeExit(runtime: NodeRuntime, graceMs: number): Promise<void> {
   if (graceMs <= 0) return;
@@ -71,6 +87,7 @@ async function shipQueuedBeforeExit(runtime: NodeRuntime, graceMs: number): Prom
     if (remaining <= 0) return;
     const { passed, cancel } = waitForPass(runtime);
     runtime.loopDispatcher.signalSend();
+    let throttledForMs: number | null;
     try {
       /**
        * The whole remaining grace, deliberately. Capping a round at a
@@ -81,15 +98,18 @@ async function shipQueuedBeforeExit(runtime: NodeRuntime, graceMs: number): Prom
        * anything. A parked loop costs the grace; that is the price of
        * not abandoning a slow one.
        */
-      await within(passed, remaining);
+      throttledForMs = await within(passed, remaining);
     } finally {
       cancel();
     }
     const present = await queuedNames(runtime, deadline);
     if (present === null) return;
     const survivors = new Set([...pending].filter((name) => present.has(name)));
-    /** Nothing of ours left this round: another is not going to help. */
-    if (survivors.size === pending.size) return;
+    /** Nothing of ours left this round: only a throttle ending in time makes another worth running. */
+    if (survivors.size === pending.size) {
+      const isThrottleOver = await waitOutThrottle(throttledForMs, deadline);
+      if (!isThrottleOver) return;
+    }
     pending = survivors;
   }
 }

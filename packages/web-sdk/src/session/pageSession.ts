@@ -38,6 +38,7 @@ import type {
   AttachPageSessionArgs,
   AttachSessionReturnArgs,
   ClaimSessionArgs,
+  ForkPageSessionArgs,
   OwnerRecord,
   PageSession,
   PageTransitionEventLike,
@@ -53,6 +54,7 @@ import type {
   StorageKeyArgs,
   StorageWriteArgs,
   UnderClaimLockArgs,
+  UnderRetiredLockArgs,
   WebStorageAreaLike,
   WriteSessionLinkArgs,
   WriteSessionRecordArgs,
@@ -75,6 +77,9 @@ const SESSION_KEYS = {
 
 /** One name per origin: every page's claims take turns under it. */
 const CLAIM_LOCK_NAME = 'keewano.claim';
+
+/** The origin's lock around the retired-ids record, a read-modify-write every page may run. */
+const RETIRED_LOCK_NAME = 'keewano.retired';
 
 /**
  * HANDOFF_MS - Longest gap between one page's release and the next
@@ -211,6 +216,26 @@ function parseSessionRecord(raw: string | null): SessionRecord | null {
   return record;
 }
 
+/**
+ * Run `run` under the origin's lock on the retired-ids record, or at
+ * once where the browser has no Web Locks: two pages that read, change
+ * and write the record back would otherwise drop each other's entries.
+ */
+async function underRetiredLock<T>({ env, run }: UnderRetiredLockArgs<T>): Promise<T> {
+  const locks = env.locks;
+  if (locks === null) return run();
+  const outcome: { ran?: boolean; value?: T } = {};
+  try {
+    await locks.request(RETIRED_LOCK_NAME, { mode: 'exclusive' }, async () => {
+      outcome.ran = true;
+      outcome.value = await run();
+    });
+  } catch (err: unknown) {
+    if (outcome.ran === true) throw err;
+  }
+  return outcome.ran === true ? (outcome.value as T) : run();
+}
+
 function parseOwnerRecord(raw: string | null): OwnerRecord | null {
   if (raw === null) return null;
   const held = RECORD_PATTERNS.HELD.exec(raw);
@@ -254,6 +279,28 @@ function sweepOwnerRecords(env: SessionEnv): void {
   }
   /** Removed after the walk: removing during it shifts the indices still to be read. */
   for (const key of stale) removeItem({ area, key });
+}
+
+/**
+ * The suffixes of the sessions a page of the site still holds. A page
+ * that left has released its record and whatever it sealed is in the
+ * queue or the exit journal, so only held records count.
+ */
+function ownerSuffixes(env: SessionEnv): string[] {
+  const area = env.localStorage;
+  if (area === null) return [];
+  const held: string[] = [];
+  try {
+    for (let index = 0; index < area.length; index += 1) {
+      const key = area.key(index);
+      if (key === null || !key.startsWith(SESSION_KEYS.OWNER_PREFIX)) continue;
+      const owner = parseOwnerRecord(area.getItem(key));
+      if (owner?.held === true) held.push(key.slice(SESSION_KEYS.OWNER_PREFIX.length));
+    }
+  } catch {
+    return held;
+  }
+  return held;
 }
 
 /**
@@ -649,21 +696,21 @@ function pause(ms: number): Promise<void> {
 
 /**
  * Move the page to a new session of its own, claimed and written to the
- * tab record as boot does for one, and switch the runtime and both
- * dispatcher buffers over to it. Batches already sealed keep their
- * session. The counter restarts until the caller seeds it. No lock: no
- * other page knows the new id.
+ * tab record as boot does for one, and switch the runtime and the
+ * dispatcher over to it. Batches already sealed keep their session.
+ * The counter restarts until the caller seeds it. No lock: no other
+ * page knows the new id. A caller that had to record the new session
+ * before it exists passes the identity it prepared.
  */
-function forkPageSession(runtime: WebSdkRuntime): void {
+function forkPageSession({ runtime, identity = newSessionIdentity() }: ForkPageSessionArgs): void {
   const { session, dispatcher } = runtime;
-  Object.assign(session, newSessionIdentity());
+  Object.assign(session, identity);
   session.claimed =
     claimSession({ env: session.env, suffix: session.suffix, token: session.token }) !== null;
   runtime.dataSessionId = session.id;
   runtime.batchFilenameSuffix = session.suffix;
   runtime.nextBatchNum = 0;
-  dispatcher.currentInBatch.dataSessionId = session.id;
-  dispatcher.currentSendingBatch.dataSessionId = session.id;
+  dispatcher.setDataSessionId(session.id);
   if (session.claimed) writeSessionRecord({ session, next: 0 });
 }
 
@@ -698,7 +745,7 @@ async function settleReturn({ runtime, onFork }: AttachSessionReturnArgs): Promi
     if (reclaimed || otherHolder(session) === null) return;
   }
   if (decided()) return;
-  forkPageSession(runtime);
+  forkPageSession({ runtime });
   await onFork(runtime);
 }
 
@@ -736,6 +783,7 @@ function attachSessionReturn(args: AttachSessionReturnArgs): () => void {
 
 export {
   CLAIM_LOCK_NAME,
+  RETIRED_LOCK_NAME,
   SESSION_KEYS,
   SESSION_TIMING,
   abortPageSession,
@@ -744,12 +792,16 @@ export {
   claimPageSession,
   claimSession,
   createSessionEnv,
+  forkPageSession,
+  newSessionIdentity,
+  ownerSuffixes,
   readItem,
   readSessionNext,
   releaseSession,
   requestReclaim,
   removeItem,
   resolvePageSession,
+  underRetiredLock,
   writeSessionLink,
   writeSessionNext,
   writeSessionRecord,

@@ -12,4 +12,15 @@ interface ResolveWindowMsArgs {
   fallback: number;
 }
 
-export type { ResolveWindowMsArgs };
+/**
+ * A limit renamed from its user spelling, as `init` was given it.
+ *
+ * value - The value under the current name, if any.
+ * deprecated - The value under the deprecated user name, if any.
+ */
+interface RenamedLimit {
+  value: number | undefined;
+  deprecated: number | undefined;
+}
+
+export type { RenamedLimit, ResolveWindowMsArgs };

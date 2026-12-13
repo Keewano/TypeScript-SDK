@@ -65,7 +65,9 @@ async function readQueueSeed({ storage, filenameSuffix }: ReadQueueSeedArgs): Pr
  * Drain whatever the dispatcher accumulated into the queue, wired to
  * this session's storage, codec, batch numbering and filename suffix.
  * It waits while a page back from the back/forward cache settles which
- * session that is.
+ * session that is. A caller sealing under another numbering and suffix
+ * (an identity switch writing the old identity's last batch) passes its
+ * own, with the hook the persist runs after its swap.
  *
  * @returns Core's persist result: `true` when every sealed slice
  *   landed on disk or there was nothing to persist.
@@ -74,13 +76,15 @@ function persistQueuedBatches(args: PersistQueuedBatchesArgs): Promise<boolean> 
   const { runtime } = args;
   const { returning } = runtime.session;
   if (returning !== null) return returning.then(() => persistQueuedBatches(args));
+  const filenameSuffix = args.filenameSuffix ?? runtime.batchFilenameSuffix;
   return persistAccumulatedBatch({
     storage: runtime.queueStorage,
     dispatcher: runtime.dispatcher,
     dir: BATCHES_DIR,
-    allocBatchNum: () => allocBatchNum(runtime),
-    filenameSuffix: runtime.batchFilenameSuffix,
+    allocBatchNum: args.allocBatchNum ?? (() => allocBatchNum(runtime)),
+    filenameSuffix,
     codec: runtime.codec,
+    ...(args.afterSwap === undefined ? {} : { afterSwap: args.afterSwap }),
     onBatchesSealed: (batches: readonly EncodedBatch[]) => {
       /**
        * These batches are queued from this moment on, so a later exit
@@ -89,6 +93,7 @@ function persistQueuedBatches(args: PersistQueuedBatchesArgs): Promise<boolean> 
        */
       runtime.exitSendSafe = false;
       runtime.lastSealed = batches;
+      runtime.lastSealedSuffix = filenameSuffix;
       args.onBatchesSealed?.(batches);
     },
   }).finally(() => releaseLastSealed(runtime));

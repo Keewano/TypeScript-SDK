@@ -15,6 +15,11 @@
  * The K-Tester HTTP header is read live from `dispatcher.pendingTestUserName`
  * per ship so a `markAsTestUser` call between ships takes effect on
  * the next batch.
+ *
+ * A `throttled` send (429 / 503) holds every upload until
+ * `throttledUntil`: the server's `Retry-After`, or `idleMs` without a
+ * usable one. Dispatcher signals still persist new events meanwhile,
+ * but never start an upload early.
  */
 
 import type {
@@ -28,6 +33,7 @@ import type {
 } from './types/sendLoop';
 import type { Codec, EncodedBatch } from '../codec/types/codec';
 import type { KEventDispatcher } from '../dispatcher';
+import type { TransportResult } from '../network';
 
 import { BinaryCodec } from '../codec/binaryCodec';
 import { consentGate } from '../consent';
@@ -79,18 +85,21 @@ async function runSendLoop(args: RunSendLoopArgs): Promise<void> {
     dispatcher: args.dispatcher,
     endpoint: args.endpoint,
     apiKey: args.apiKey,
-    installIdForBatch: args.installIdForBatch ?? (() => args.installId),
+    installIdForBatch: args.installIdForBatch ?? ((): Uint8Array => args.installId),
     getConsent: args.getConsent,
     getNextBatchNum: args.getNextBatchNum,
     signal: args.signal,
     batchesDir: args.batchesDir,
     batchesPerCycle: args.batchesPerCycle ?? DEFAULT_BATCHES_PER_CYCLE,
     capBytes: args.capBytes ?? DEFAULT_CAP_BYTES,
+    idleMs: args.idleMs ?? DEFAULT_IDLE_MS,
     customEventSet: args.customEventSet,
     customEventsRegistered: false,
     configErrorLogged: false,
     registrarErrorLogged: false,
     lastRetryableReason: null,
+    throttledUntil: 0,
+    passSkippedForThrottle: false,
     filenameSuffix: args.filenameSuffix,
     getExtraHeaders: args.getExtraHeaders,
     extraHeaders: {},
@@ -132,7 +141,6 @@ async function runSendLoop(args: RunSendLoopArgs): Promise<void> {
   if (ctx.filenameSuffix !== undefined && !isValidFilenameSuffix(ctx.filenameSuffix)) {
     throw new Error(`runSendLoop: invalid filenameSuffix "${ctx.filenameSuffix}"`);
   }
-  const idleMs = args.idleMs ?? DEFAULT_IDLE_MS;
 
   while (!ctx.signal.aborted) {
     /**
@@ -171,7 +179,11 @@ async function runSendLoop(args: RunSendLoopArgs): Promise<void> {
     }
 
     if (ctx.signal.aborted) return;
-    await waitForSignalOrTimeout({ dispatcher: ctx.dispatcher, idleMs, signal: ctx.signal });
+    await waitForSignalOrTimeout({
+      dispatcher: ctx.dispatcher,
+      idleMs: nextWaitMs(ctx),
+      signal: ctx.signal,
+    });
     if (ctx.signal.aborted) return;
 
     /**
@@ -203,13 +215,15 @@ async function runSendLoop(args: RunSendLoopArgs): Promise<void> {
  * custom-events schema is registered, then run a ship pass. A
  * registration failure aborts this iteration's ship pass but leaves
  * the on-disk queue intact so the next tick retries from scratch.
- * `'keep'` (Pending): no-op; events accumulate locally.
+ * `'keep'` (Pending): no-op; events accumulate locally. While a
+ * throttle holds, `'send'` is a no-op too.
  *
  * Whatever it decided, `onPassEnd` fires afterwards, so a host waiting
  * for the loop to reach a boundary is told about the passes that
  * shipped nothing as well as the ones that did.
  */
 async function runConsentDecision(ctx: LoopContext): Promise<void> {
+  ctx.passSkippedForThrottle = false;
   try {
     const decision = readConsentSafely(ctx);
     if (decision === 'delete') {
@@ -217,6 +231,9 @@ async function runConsentDecision(ctx: LoopContext): Promise<void> {
       return;
     }
     if (decision !== 'send') return;
+    /** Every wake-up re-enters here, so the wait alone would not hold uploads off. */
+    ctx.passSkippedForThrottle = performance.now() < ctx.throttledUntil;
+    if (ctx.passSkippedForThrottle) return;
     const ready = await ensureCustomEventsRegistered(ctx);
     if (ready) await runShipPass(ctx);
   } finally {
@@ -227,7 +244,7 @@ async function runConsentDecision(ctx: LoopContext): Promise<void> {
      * an unreadable queue will never announce.
      */
     try {
-      ctx.onPassEnd?.();
+      ctx.onPassEnd?.({ throttledForMs: throttleRemainingMs(ctx) });
     } catch {
       /** A host observer must never kill the loop. */
     }
@@ -431,7 +448,7 @@ const persistChains = new WeakMap<KEventDispatcher, Promise<void>>();
  *   swap-recovery path dropped a prior payload. The send loop ignores
  *   the result (persistence stays best-effort there); a caller that
  *   promised durability to its host (the Node relay's
- *   `reportUserBatch`) surfaces `false` as a failure.
+ *   `reportEntityBatch`) surfaces `false` as a failure.
  */
 function persistAccumulatedBatch(args: PersistAccumulatedBatchArgs): Promise<boolean> {
   const previous = persistChains.get(args.dispatcher);
@@ -490,8 +507,10 @@ async function persistSwappedBatch(args: PersistAccumulatedBatchArgs): Promise<b
       return false;
     }
   }
+  const hookError = runAfterSwap(args.afterSwap);
   const sending = dispatcher.currentSendingBatch;
   if (sending.byteSize() === 0) {
+    rethrowHookError(hookError);
     return persisted;
   }
   const finalBatchEndTime = Math.floor(Date.now() / 1000);
@@ -544,7 +563,23 @@ async function persistSwappedBatch(args: PersistAccumulatedBatchArgs): Promise<b
       /** Best-effort cleanup; reset failure must not reject the loop. */
     }
   }
+  rethrowHookError(hookError);
   return persisted;
+}
+
+/** Run the host's after-swap hook; a throw is held so the sealed batch is still saved. */
+function runAfterSwap(hook: (() => void) | undefined): Error | null {
+  if (hook === undefined) return null;
+  try {
+    hook();
+    return null;
+  } catch (err: unknown) {
+    return err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+function rethrowHookError(error: Error | null): void {
+  if (error !== null) throw error;
 }
 
 /**
@@ -689,6 +724,11 @@ async function deleteAllBatches(ctx: LoopContext): Promise<void> {
  *      retry next iteration.
  *   4. `'error'` -> warn once per loop session, retry next iteration.
  *
+ * A 429 / 503 on either call is a throttle, not an outage or a
+ * refusal: it holds every upload for the server's `Retry-After`
+ * through `throttleUploads`, exactly as a throttled batch does, and
+ * logs neither warning.
+ *
  * `AbortError` / `TimeoutError` from the registrar calls are caught
  * here: shutdown's abort signal
  * fires every in-flight `fetch` and we don't want the loop to die.
@@ -711,6 +751,11 @@ async function ensureCustomEventsRegistered(ctx: LoopContext): Promise<boolean> 
   if (ctx.customEventSet === undefined || ctx.customEventSet.version === 0) return true;
   if (ctx.customEventsRegistered) return true;
   ctx.extraHeaders = await resolveExtraHeaders(ctx);
+  /** A holder, not a `let`: TS would keep a `let` narrowed to its initializer past the callback. */
+  const throttle: { throttleWaitMs?: number | null } = {};
+  const onThrottled = (throttleWaitMs: number | null): void => {
+    throttle.throttleWaitMs = throttleWaitMs;
+  };
   let status;
   try {
     status = await ctx.registrar.getStatus({
@@ -719,6 +764,7 @@ async function ensureCustomEventsRegistered(ctx: LoopContext): Promise<boolean> 
       version: ctx.customEventSet.version,
       signal: ctx.signal,
       extraHeaders: ctx.extraHeaders,
+      onThrottled,
     });
   } catch (error: unknown) {
     logConfigError(ctx, error);
@@ -727,6 +773,10 @@ async function ensureCustomEventsRegistered(ctx: LoopContext): Promise<boolean> 
   if (status === 'known') {
     ctx.customEventsRegistered = true;
     return true;
+  }
+  if (throttle.throttleWaitMs !== undefined) {
+    await throttleRegistration(ctx, throttle.throttleWaitMs, 'custom-events probe');
+    return false;
   }
   if (status !== 'needs-registration') {
     logRegistrarUnavailable(ctx);
@@ -740,9 +790,14 @@ async function ensureCustomEventsRegistered(ctx: LoopContext): Promise<boolean> 
       ceSet: ctx.customEventSet,
       signal: ctx.signal,
       extraHeaders: ctx.extraHeaders,
+      onThrottled,
     });
   } catch (error: unknown) {
     logConfigError(ctx, error);
+    return false;
+  }
+  if (!posted && throttle.throttleWaitMs !== undefined) {
+    await throttleRegistration(ctx, throttle.throttleWaitMs, 'custom-events registration');
     return false;
   }
   if (!posted) {
@@ -792,7 +847,7 @@ async function runShipPass(ctx: LoopContext): Promise<void> {
   for (const file of files) {
     /** An aborted pass reports nothing: teardown is not a queue observation. */
     if (ctx.signal.aborted) return;
-    const ok = await shipOneBatch(ctx, file.path);
+    const ok = await shipOneBatch(ctx, file.path, listed.length - removed);
     if (!ok) break;
     removed += 1;
   }
@@ -835,7 +890,8 @@ function noteQueueDrained(ctx: LoopContext): void {
 /**
  * Load a single `.kwub`, POST it to `/in`, and act on the transport's
  * typed result: `'ok'` deletes the file, `'retryable'` leaves it on
- * disk for the next pass, `'fatal'` (the server permanently rejected
+ * disk for the next pass, `'throttled'` leaves it and holds every
+ * upload (see {@link throttleUploads}), `'fatal'` (the server permanently rejected
  * the batch; a retry can never succeed) logs the reason, deletes the
  * file, and lets the pass continue. A corrupted file (loadBatch
  * returns null) is treated as already-shipped: it is deleted so the
@@ -854,12 +910,14 @@ function noteQueueDrained(ctx: LoopContext): void {
  * `pendingTestUserName` so a `markAsTestUser` call between ships
  * takes effect on the next batch.
  *
+ * `pending` is the queue depth including this batch, for the throttle log.
+ *
  * @returns `true` when the batch has been delivered or pruned (the
  *   pass can keep going); `false` when the POST failed and the file
  *   stays on disk for retry (the caller should stop the pass to
  *   avoid burning HTTP budget against a server that is down).
  */
-async function shipOneBatch(ctx: LoopContext, path: string): Promise<boolean> {
+async function shipOneBatch(ctx: LoopContext, path: string, pending: number): Promise<boolean> {
   let record;
   try {
     record = await loadBatch({ storage: ctx.storage, path, codec: ctx.codec });
@@ -901,7 +959,7 @@ async function shipOneBatch(ctx: LoopContext, path: string): Promise<boolean> {
       ctx: {
         endpoint: ctx.endpoint,
         apiKey: ctx.apiKey,
-        installId: ctx.installIdForBatch(record),
+        installId: ctx.installIdForBatch(record, path),
         testUser: ctx.dispatcher.pendingTestUserName,
         signal: ctx.signal,
         extraHeaders: ctx.extraHeaders,
@@ -913,6 +971,7 @@ async function shipOneBatch(ctx: LoopContext, path: string): Promise<boolean> {
     }
     if (result.kind === 'fatal') fatalReason = result.reason;
     if (result.kind === 'retryable') logRetryableReason(ctx, result.reason);
+    if (result.kind === 'throttled') throttleUploads(ctx, result, pending);
   } catch (error: unknown) {
     /**
      * AbortError / TimeoutError re-raised by the transport land here.
@@ -1029,6 +1088,63 @@ function logRetryableReason(ctx: LoopContext, reason: string): void {
   if (ctx.lastRetryableReason === reason) return;
   ctx.lastRetryableReason = reason;
   console.warn('Keewano: batch delivery failed; will retry.', reason);
+}
+
+/**
+ * Hold every upload for the wait a throttled send asked for, or
+ * `idleMs` when it carried no usable `Retry-After`. Never counted as a
+ * failure: the batch stays queued and nothing is dropped.
+ */
+function throttleUploads(
+  ctx: LoopContext,
+  result: Extract<TransportResult, { kind: 'throttled' }>,
+  pending: number,
+): void {
+  const waitMs = result.throttleWaitMs ?? ctx.idleMs;
+  ctx.throttledUntil = performance.now() + waitMs;
+  console.debug(
+    `Keewano: uploads paused for ${waitMs} ms by ingress throttling (${result.reason}); ${pending} batches pending.`,
+  );
+}
+
+/**
+ * Hold every upload for the wait a throttled custom-events probe or
+ * registration asked for. Registration gates every batch, so its
+ * throttle holds the whole queue, the same as a throttled batch.
+ */
+async function throttleRegistration(
+  ctx: LoopContext,
+  throttleWaitMs: number | null,
+  reason: string,
+): Promise<void> {
+  let pending = 0;
+  try {
+    pending = (await listBatches({ storage: ctx.storage, dir: ctx.batchesDir })).length;
+  } catch {
+    /** Only the debug line's count is lost; the throttle holds regardless. */
+  }
+  throttleUploads(ctx, { kind: 'throttled', reason, throttleWaitMs }, pending);
+}
+
+/**
+ * Whole ms left of the throttle, `0` when none holds. Rounded up: the
+ * monotonic clock is fractional, the dispatcher's wait takes whole ms,
+ * and waking a fraction early would find the throttle still on.
+ */
+function throttleRemainingMs(ctx: LoopContext): number {
+  return Math.max(0, Math.ceil(ctx.throttledUntil - performance.now()));
+}
+
+/**
+ * The next wait: what is left of a throttle, capped at `idleMs` so
+ * events reported mid-throttle still reach disk on the usual cadence.
+ * A pass skipped for a throttle that has ended since runs again at
+ * once rather than after `idleMs`.
+ */
+function nextWaitMs(ctx: LoopContext): number {
+  const remainingMs = throttleRemainingMs(ctx);
+  if (remainingMs > 0) return Math.min(remainingMs, ctx.idleMs);
+  return ctx.passSkippedForThrottle ? 0 : ctx.idleMs;
 }
 
 /**

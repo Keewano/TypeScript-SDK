@@ -1,8 +1,11 @@
 /**
  * `K-SDK` HTTP header value. The header tells the ingress server which
- * platform SDK produced the request. The version portion is read at
- * compile time from `packages/core/package.json` via `resolveJsonModule`,
- * so bumping that field updates the wire identifier with no source edit.
+ * platform SDK produced the request. The version portion is read at run
+ * time from `packages/core/package.json`, so bumping that field updates
+ * the wire identifier with no source edit. The manifest is taken through
+ * its default export: an ES module may import only the default export
+ * of a JSON module, and bundlers warn on a named one, which the ES
+ * module build would hand to every web consumer.
  *
  * There is no default platform: every SDK MUST call `configureSdkPlatform`
  * during init (the React Native facade passes `ReactNative`, the Node
@@ -16,7 +19,7 @@
  * nothing else moves.
  */
 
-import { version as PACKAGE_VERSION } from '../../../package.json';
+import packageJson from '../../../package.json';
 
 let sdkPlatform: string | null = null;
 
@@ -57,7 +60,7 @@ function resolveSdkTag(): string {
   if (sdkPlatform === null) {
     throw new Error('resolveSdkTag: SDK platform not configured');
   }
-  return `${sdkPlatform}/${PACKAGE_VERSION}`;
+  return `${sdkPlatform}/${packageJson.version}`;
 }
 
 export { assertSdkPlatformConfigured, configureSdkPlatform, resolveSdkTag };

@@ -25,6 +25,13 @@ const IDS_FILE_SIZE = 32;
 const PRE_SDK_REG_FILENAME = 'Keewano_PreSDKReg';
 
 /**
+ * The install ids this install retired, each with the batch files still
+ * on disk under it. Beside the identifiers file, never under the batch
+ * directory, where a listing of batches would see it.
+ */
+const RETIRED_IDS_FILENAME = 'Keewano_RetiredIds';
+
+/**
  * On-disk file holding the QA test-user marker name as UTF-8 bytes.
  * Loaded on init so the marker survives app restart; persisted on
  * every `Keewano.markAsTestUser` call. Absence of the file means
@@ -44,6 +51,7 @@ export {
   IDS_FILE_SIZE,
   IDS_FILENAME,
   PRE_SDK_REG_FILENAME,
+  RETIRED_IDS_FILENAME,
   TEST_USER_FILENAME,
   TEST_USER_MAX_LENGTH,
 };

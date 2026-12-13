@@ -15,9 +15,11 @@ import type { StorageAdapter } from '../../storage';
  * installId - 16-byte install UUID sent as `K-InstallId`. A device SDK's
  *   real persisted id, or all-zero for a server-relay loop.
  * installIdForBatch - Optional per-batch override of `installId`: given
- *   the loaded batch, returns the 16 bytes to send as `K-InstallId` for
- *   it. A relay that ships on behalf of many end users passes each
- *   batch's own user id here. Defaults to `installId` for every batch.
+ *   the loaded batch and its file path, returns the 16 bytes to send as
+ *   `K-InstallId` for it. A relay that ships on behalf of many end users
+ *   passes each batch's own user id here; a device SDK that retired an
+ *   install id resolves the files sealed under it by their name.
+ *   Defaults to `installId` for every batch.
  * getConsent - Callback that returns the current consent state on
  *   every iteration. The runtime singleton is the source of truth;
  *   the loop reads through this function so a consent flip while
@@ -29,7 +31,8 @@ import type { StorageAdapter } from '../../storage';
  * signal - Abort signal that ends the loop. `shutdown()` aborts it.
  * batchesDir - Directory under the storage adapter where `.kwub`
  *   batch files live.
- * idleMs - Idle-wait timeout per iteration. Defaults to 30000.
+ * idleMs - Idle-wait timeout per iteration, and how long a throttled
+ *   send without a usable `Retry-After` holds uploads. Defaults to 30000.
  * batchesPerCycle - Maximum number of batches shipped per send
  *   pass. Defaults to 30 to bound RAM and HTTP concurrency.
  * capBytes - On-disk batch directory cap. Defaults to 50 MB.
@@ -71,8 +74,10 @@ import type { StorageAdapter } from '../../storage';
  *   boundary, because it fires only when a pass COMPLETED: a host that
  *   declares a custom-event set while the registration endpoint is
  *   down would wait its whole exit grace for a tick that never comes,
- *   over a queue that could not have shipped. Carries nothing; the
- *   depth is the host's to read. A throw is swallowed.
+ *   over a queue that could not have shipped. Carries how long a
+ *   throttle still holds uploads (see `OnPassEndArgs`), so a host can
+ *   tell a loop that will ship soon from one that cannot; the depth is
+ *   the host's to read. A throw is swallowed.
  * onBatchesSealed - Optional observer of every batch the LOOP's own
  *   persist seals (see `PersistAccumulatedBatchArgs.onBatchesSealed`).
  *   Together with `onShipPass` it lets a host track queue emptiness
@@ -93,7 +98,7 @@ interface RunSendLoopArgs {
   endpoint: string;
   apiKey: string;
   installId: Uint8Array;
-  installIdForBatch?: (batch: EncodedBatch) => Uint8Array;
+  installIdForBatch?: (batch: EncodedBatch, path: string) => Uint8Array;
   getConsent: () => ConsentState;
   getNextBatchNum: () => number;
   signal: AbortSignal;
@@ -106,7 +111,7 @@ interface RunSendLoopArgs {
   transport?: Transport;
   customEventsRegistrar?: CustomEventsRegistrar;
   onShipPass?: (args: OnShipPassArgs) => void;
-  onPassEnd?: () => void;
+  onPassEnd?: (args: OnPassEndArgs) => void;
   onBatchesSealed?: (batches: readonly EncodedBatch[]) => void;
   getExtraHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
   filenameSuffix?: string;
@@ -125,11 +130,22 @@ interface OnShipPassArgs {
 }
 
 /**
+ * Args for the `onPassEnd` observer.
+ *
+ * throttledForMs - How long a 429 / 503 still holds every upload, in
+ *   ms; `0` when no throttle holds. A pass that shipped nothing while
+ *   this is positive is waiting on the server, not failing.
+ */
+interface OnPassEndArgs {
+  throttledForMs: number;
+}
+
+/**
  * Frozen view of `RunSendLoopArgs` that the loop's internal helpers
  * consume. Defaults are resolved into concrete values so helpers do
  * not branch on `undefined` per iteration. Field semantics match
  * `RunSendLoopArgs`; the only shape difference is that
- * `batchesPerCycle` and `capBytes` are non-optional here.
+ * `batchesPerCycle`, `capBytes` and `idleMs` are non-optional here.
  *
  * storage - See `RunSendLoopArgs.storage`.
  * dispatcher - See `RunSendLoopArgs.dispatcher`.
@@ -143,6 +159,7 @@ interface OnShipPassArgs {
  * batchesDir - See `RunSendLoopArgs.batchesDir`.
  * batchesPerCycle - Concrete cap (default 30 applied at args parse).
  * capBytes - Concrete cap (default 50 MB applied at args parse).
+ * idleMs - Concrete idle wait (default 30 s applied at args parse).
  * customEventSet - See `RunSendLoopArgs.customEventSet`.
  * customEventsRegistered - Mutable session flag flipped to `true`
  *   once the server has confirmed it knows `customEventSet.version`
@@ -164,6 +181,13 @@ interface OnShipPassArgs {
  *   pass that left nothing, or a consent wipe). Suppresses consecutive
  *   duplicates so an outage logs once at its start (and again on a
  *   reason change) instead of every retry cycle.
+ * throttledUntil - `performance.now()` before which nothing is uploaded,
+ *   set by a throttled send; `0` when no throttle holds. A monotonic
+ *   clock, so a device clock moved back cannot stretch the throttle
+ *   past its 300 s cap.
+ * passSkippedForThrottle - Whether the current iteration's pass was
+ *   skipped because a throttle held, so the wait after it can re-run
+ *   the pass at once when the throttle has ended since.
  * filenameSuffix - Optional multi-writer discriminator forwarded into
  *   every persisted batch filename; `undefined` on single-writer
  *   platforms.
@@ -185,18 +209,21 @@ interface LoopContext {
   dispatcher: KEventDispatcher;
   endpoint: string;
   apiKey: string;
-  installIdForBatch: (batch: EncodedBatch) => Uint8Array;
+  installIdForBatch: (batch: EncodedBatch, path: string) => Uint8Array;
   getConsent: () => ConsentState;
   getNextBatchNum: () => number;
   signal: AbortSignal;
   batchesDir: string;
   batchesPerCycle: number;
   capBytes: number;
+  idleMs: number;
   customEventSet: CustomEventSet | undefined;
   customEventsRegistered: boolean;
   configErrorLogged: boolean;
   registrarErrorLogged: boolean;
   lastRetryableReason: string | null;
+  throttledUntil: number;
+  passSkippedForThrottle: boolean;
   filenameSuffix: string | undefined;
   getExtraHeaders: (() => Record<string, string> | Promise<Record<string, string>>) | undefined;
   extraHeaders: Record<string, string>;
@@ -204,7 +231,7 @@ interface LoopContext {
   transport: Transport;
   registrar: CustomEventsRegistrar;
   onShipPass: ((args: OnShipPassArgs) => void) | undefined;
-  onPassEnd: (() => void) | undefined;
+  onPassEnd: ((args: OnPassEndArgs) => void) | undefined;
   onBatchesSealed: ((batches: readonly EncodedBatch[]) => void) | undefined;
   persist: (() => Promise<unknown>) | undefined;
 }
@@ -277,6 +304,11 @@ interface WaitForSignalOrTimeoutArgs {
  *   ordering is what lets the observer run synchronously at all, and
  *   nothing in the types or the lint rules can catch a caller that
  *   breaks this.
+ * afterSwap - Optional synchronous hook run right after the swap, while
+ *   the sealed batch waits for its write. A host switching identity
+ *   does it here, so nothing can be appended between the seal and the
+ *   switch; the constraint on `onBatchesSealed` applies to it too. A
+ *   throw from it is rethrown once the sealed batch has been saved.
  */
 interface PersistAccumulatedBatchArgs {
   storage: StorageAdapter;
@@ -286,6 +318,7 @@ interface PersistAccumulatedBatchArgs {
   codec?: Codec;
   filenameSuffix?: string;
   onBatchesSealed?: (batches: readonly EncodedBatch[]) => void;
+  afterSwap?: () => void;
 }
 
 /**
@@ -315,6 +348,7 @@ interface SaveSlicesArgs {
 
 export type {
   DropInMemoryBatchesArgs,
+  OnPassEndArgs,
   OnShipPassArgs,
   LoopContext,
   PurgeRevokedDataArgs,

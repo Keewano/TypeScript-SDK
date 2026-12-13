@@ -1,9 +1,9 @@
 /**
- * Where sealed user batches go: one `.kwub` per batch under the user
+ * Where sealed entity batches go: one `.kwub` per batch under the entity
  * session's file-name suffix, then a wake of the send loop. Writes are
  * chained on the runtime so two seals never interleave their files,
  * and the chain's tail is what a caller awaits when it promised the
- * host durability (`reportUserBatch`).
+ * host durability (`reportEntityBatch`).
  */
 
 import type { PersistSealedBatchesArgs } from '../types/persistSealed';

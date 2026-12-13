@@ -1,29 +1,35 @@
 /**
- * Relay reporting for a server that sends telemetry on behalf of many end
- * users from a single process. `reportUserBatch` collects the events of
- * `build` into the given user's queue and seals that queue at once, so
+ * Relay reporting for a server that sends telemetry on behalf of many
+ * entities from a single process. `reportEntityBatch` collects the events of
+ * `build` into the given entity's queue and seals that queue at once, so
  * what the host just reported ships now rather than when the queue would
- * have sealed on its own. The batch carries the user's id in its metadata
- * and NO in-stream `USER_ID_ASSIGNED` marker (the user is fixed for the
- * whole queue), so the server attributes it by its batch-level user id.
+ * have sealed on its own. The batch carries the entity's id in its metadata
+ * and NO in-stream `USER_ID_ASSIGNED` marker (the entity is fixed for the
+ * whole queue), so the server attributes it by its batch-level entity id.
  *
- * Mechanism: `withUser` installs the user's sink as the runtime's
+ * Mechanism: `withEntity` installs the entity's sink as the runtime's
  * dispatcher for the duration of the synchronous `build`, so the shared
  * `report*` functions land their events in that queue and dedup onboarding
- * milestones over that user's counters. The seal hands the batches to the
+ * milestones over that entity's counters. The seal hands the batches to the
  * persistence chain and the call resolves once they are on disk.
  *
  * The reporter handed to `build` is guarded by a per-build token: each
- * `reportUserBatch` call mints a fresh token, builds a reporter bound to
+ * `reportEntityBatch` call mints a fresh token, builds a reporter bound to
  * it, and installs the token as the active one only while that `build`
  * call is on the stack. Every reporter method re-checks its captured
  * token against the active one, so a reporter used after `build` returns
  * (a captured reference, an `async` build that resumed past an `await`,
- * or a reporter from one build invoked inside ANOTHER user's build)
+ * or a reporter from one build invoked inside ANOTHER entity's build)
  * throws instead of silently writing into the wrong queue.
  */
 
-import type { ReportUserBatchArgs, UserReporter } from '../types/relay';
+import type {
+  EntityReporter,
+  ReportBatchArgs,
+  ReportEntityBatchArgs,
+  ReportUserBatchArgs,
+} from '../types/relay';
+import type { EntityRef } from '../types/report';
 
 import {
   logError,
@@ -43,12 +49,12 @@ import {
   reportSubscriptionRevenue,
 } from '@keewano/core';
 
-import { withUser } from './report';
+import { withEntity } from './report';
 
 /**
  * Token of the currently-executing `build` window; `null` between builds.
- * A boolean gate is not enough here: a reporter captured in user A's
- * build and invoked synchronously inside user B's build would pass a
+ * A boolean gate is not enough here: a reporter captured in entity A's
+ * build and invoked synchronously inside entity B's build would pass a
  * boolean check and write A's events into B's queue. Comparing the
  * reporter's own token against the active one rejects exactly that.
  */
@@ -64,22 +70,23 @@ function isThenable(value: unknown): boolean {
 }
 
 /**
- * Build the per-user emission surface for ONE `reportUserBatch` call.
+ * Build the per-entity emission surface for ONE `reportEntityBatch` call.
  * Every method checks that the reporter's captured `token` is still the
  * active build token, then delegates to the shared core `report*`
- * function, which reads the active runtime that `withUser` has pointed
- * at the user's queue. A reporter outlives its build only as a dead
+ * function, which reads the active runtime that `withEntity` has pointed
+ * at the entity's queue. A reporter outlives its build only as a dead
  * handle: once the token is retired (or another build's token is
  * active), every method throws instead of emitting into a queue that
- * belongs to nobody - or to somebody else.
+ * belongs to nobody - or to somebody else. `fnName` is the public batch
+ * call the reporter came from, which names that error.
  */
-function createUserReporter(token: symbol): UserReporter {
+function createEntityReporter(token: symbol, fnName: string): EntityReporter {
   const guarded = <Args extends unknown[]>(
     fn: (...args: Args) => void,
   ): ((...args: Args) => void) => {
     return (...args: Args): void => {
       if (activeBuildToken !== token) {
-        throw new Error('reportUserBatch: reporter used outside its build callback');
+        throw new Error(`${fnName}: reporter used outside its build callback`);
       }
       fn(...args);
     };
@@ -104,49 +111,60 @@ function createUserReporter(token: symbol): UserReporter {
 }
 
 /**
- * Collect the events of `build` for one end user and ship them now.
- * Resolves once the user's queue, including anything the per-user API
- * had already queued for that user, is sealed and durably persisted; it
+ * Collect the events of `build` for one entity and ship them now.
+ * Resolves once the entity's queue, including anything the per-entity API
+ * had already queued for that entity, is sealed and durably persisted; it
  * ships on the next send-loop pass, woken immediately. A `build` that
  * adds nothing to an empty queue writes nothing and resolves.
  *
- * @param args - See {@link ReportUserBatchArgs}.
- * @throws TypeError when a string `userId` is not a valid UUID.
- * @throws RangeError when a bigint `userId` is negative or exceeds uint64.
- * @throws Error when `userId` resolves to the all-zero id (nothing may ship
- *   under the empty "no user" id), when `build` throws or is not
+ * @param args - See {@link ReportBatchArgs}.
+ * @throws Error when no `entityId` is given, or when both `entityId` and
+ *   the deprecated `userId` are given.
+ * @throws TypeError when a string `entityId` is not a valid UUID.
+ * @throws RangeError when a bigint `entityId` is negative or exceeds uint64.
+ * @throws Error when `entityId` resolves to the all-zero id (nothing may ship
+ *   under the empty "no entity" id), when `build` throws or is not
  *   synchronous (the events it appended before the throw or its first
- *   `await` stay in the user's queue and ship with its next seal), or when
+ *   `await` stay in the entity's queue and ship with its next seal), or when
  *   a batch this call sealed could not be persisted (a storage write
  *   failed, so the caller must not assume delivery). On a queue large
  *   enough to seal into several batches, a failed write drops that batch
  *   while the others land - those WILL ship, so re-reporting the same
  *   events after a rejection can duplicate them on the server.
  */
-async function reportUserBatch({ userId, build }: ReportUserBatchArgs): Promise<void> {
+async function reportBatch({ fnName, args }: ReportBatchArgs): Promise<void> {
   /**
-   * Reject a nested call before touching runtime state. A reportUserBatch
+   * Read inside this async body, so a missing args bag rejects like every
+   * other refusal instead of throwing. Both keys are read whichever call
+   * this is: an untyped caller passing both must hit the same refusal a
+   * per-call report gives, not have one of them silently dropped.
+   */
+  const { build } = args;
+  const { entityId, userId } = args as Partial<EntityRef>;
+  const ref: EntityRef = { entityId, userId };
+  /**
+   * Reject a nested call before touching runtime state. A batch call
    * invoked from inside another's `build` would otherwise retire the outer
    * token in its own finally, corrupting the outer build window.
    */
   if (activeBuildToken !== null) {
-    throw new Error('reportUserBatch: nested call inside build');
+    throw new Error(`${fnName}: nested call inside build`);
   }
-  const persisted = withUser<Promise<boolean> | null>({
-    fnName: 'reportUserBatch',
-    userId,
-    run: ({ runtime, userIdBytes }) => {
+  const persisted = withEntity<Promise<boolean> | null>({
+    fnName,
+    ref,
+    run: ({ runtime, entityIdBytes }) => {
       /**
        * Snapshot before `build`: a queue that crosses the cut threshold
        * inside `build` seals itself right there, and that write belongs
        * to this call as much as the explicit seal below does.
        */
       const alreadyPending = new Set(runtime.pendingPersists);
-      const buildToken = Symbol('reportUserBatch build');
+      const buildToken = Symbol(`${fnName} build`);
       activeBuildToken = buildToken;
       let buildResult: unknown;
       try {
-        buildResult = build(createUserReporter(buildToken));
+        buildResult = build(createEntityReporter(buildToken, fnName));
       } finally {
         activeBuildToken = null;
       }
@@ -158,16 +176,16 @@ async function reportUserBatch({ userId, build }: ReportUserBatchArgs): Promise<
          * observe it, and say what was lost.
          */
         Promise.resolve(buildResult).catch((error: unknown) => {
-          console.error('reportUserBatch: async build rejected after it was refused.', error);
+          console.error(`${fnName}: async build rejected after it was refused.`, error);
         });
-        throw new Error('reportUserBatch: build must be synchronous');
+        throw new Error(`${fnName}: build must be synchronous`);
       }
       /**
        * A seal hands its batches to the persistence chain synchronously,
        * so every write this call caused is pending by now, and none of
        * them can have settled inside this synchronous frame.
        */
-      runtime.users.sealUser(userIdBytes);
+      runtime.entities.sealUser(entityIdBytes);
       const mine = [...runtime.pendingPersists].filter((step) => !alreadyPending.has(step));
       return mine.length === 0 ? null : Promise.all(mine).then((saved) => saved.every(Boolean));
     },
@@ -178,8 +196,21 @@ async function reportUserBatch({ userId, build }: ReportUserBatchArgs): Promise<
    * evaporated, so surface it as a rejection.
    */
   if (persisted !== null && !(await persisted)) {
-    throw new Error('reportUserBatch: batch persistence failed');
+    throw new Error(`${fnName}: batch persistence failed`);
   }
 }
 
-export { reportUserBatch };
+/** Collect the events of `build` for one entity and ship them now; see {@link reportBatch}. */
+function reportEntityBatch(args: ReportEntityBatchArgs): Promise<void> {
+  return reportBatch({ fnName: 'reportEntityBatch', args });
+}
+
+/**
+ * @deprecated Renamed to {@link reportEntityBatch}, with `userId` renamed
+ * to `entityId`. Same behaviour; its errors name `reportUserBatch`.
+ */
+function reportUserBatch(args: ReportUserBatchArgs): Promise<void> {
+  return reportBatch({ fnName: 'reportUserBatch', args });
+}
+
+export { reportEntityBatch, reportUserBatch };

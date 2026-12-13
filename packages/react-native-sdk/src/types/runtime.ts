@@ -34,7 +34,12 @@
  *   no scene has been emitted yet.
  */
 
-import type { ConsentState, KeewanoRuntime, KEventDispatcher } from '@keewano/core';
+import type {
+  ConsentState,
+  KeewanoRuntime,
+  KEventDispatcher,
+  RetiredInstallIds,
+} from '@keewano/core';
 
 import type { KeewanoConfig } from './config';
 import type { PlatformAdapter } from './platformAdapter';
@@ -53,6 +58,8 @@ interface SdkRuntime extends KeewanoRuntime {
   detachFns: Array<() => void>;
   nextBatchNum: number;
   lastSceneName: string | undefined;
+  retiredInstallIds: RetiredInstallIds;
+  batchFilenameSuffix: string | undefined;
 }
 
 export type { SdkRuntime };

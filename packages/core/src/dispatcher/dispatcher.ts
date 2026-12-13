@@ -43,6 +43,7 @@ import type {
   AddEventStringItemsExchangeArgs,
   AddEventUint16x2Args,
   KEventDispatcherArgs,
+  ResetIdentityArgs,
   WaitForSignalArgs,
 } from './types/dispatcher';
 import type { EventSink } from './types/eventSink';
@@ -77,7 +78,9 @@ const THRESHOLDS = {
 class KEventDispatcher implements EventSink {
   private inBatch: KBatch;
   private sendingBatch: KBatch;
+  private installId: Uint8Array;
   private userId: Uint8Array;
+  private dataSessionId: Uint8Array;
   private readonly appender: EventAppender;
   private testUserName: string | null;
   private sendTestUserName: string | null;
@@ -174,7 +177,9 @@ class KEventDispatcher implements EventSink {
       dataSessionId,
       builder: resolvedCodec.createBuilder({ cutThresholdBytes: THRESHOLDS.CUT }),
     });
+    this.installId = installId;
     this.userId = userId;
+    this.dataSessionId = dataSessionId;
     this.appender = new EventAppender({
       initialTimestamp,
       target: () => this.inBatch.builder,
@@ -423,7 +428,9 @@ class KEventDispatcher implements EventSink {
    * previous `sendingBatch` and clear its builder (via `resetForReuse`)
    * before calling `swapBatches` again. A second swap before
    * consumption throws rather than silently overwriting the unsent
-   * snapshot.
+   * snapshot. The batch that comes back as the in-batch takes the
+   * identity the dispatcher holds now, so an identity set between
+   * swaps reaches it.
    *
    * @throws Error when `sendingBatch.byteSize() !== 0`, i.e. the
    *   previously frozen batch has not yet been consumed by the send
@@ -439,7 +446,9 @@ class KEventDispatcher implements EventSink {
     this.inBatch = tmp;
 
     this.inBatch.resetForReuse();
+    this.inBatch.installId = this.installId;
     this.inBatch.userId = this.userId;
+    this.inBatch.dataSessionId = this.dataSessionId;
 
     if (this.testUserName !== null) {
       this.sendTestUserName = this.testUserName;
@@ -625,6 +634,67 @@ class KEventDispatcher implements EventSink {
   }
 
   /**
+   * Continue under a new install identity and a new session with no
+   * user set, for a host whose user logged out. The in-batch must be
+   * empty: the host seals what the old identity collected with a swap
+   * and switches in the same synchronous step, so the sealed sending
+   * batch keeps the old ids on its way to disk while everything
+   * appended from here on carries the new ones. No event marks the
+   * switch: the new session opens the way a launch does, with whatever
+   * the host emits next.
+   *
+   * @throws Error when the in-batch still holds events.
+   * @throws TypeError when either id is not a 16-byte buffer.
+   * @throws Error when either id is all-zero.
+   */
+  resetIdentity({ installId, dataSessionId }: ResetIdentityArgs): void {
+    if (this.inBatch.byteSize() !== 0) {
+      throw new Error('resetIdentity: in-batch not sealed');
+    }
+    assertUint8Array({ fnName: 'resetIdentity: installId', value: installId, expectedLength: 16 });
+    assertNonZeroBytes({ bytes: installId, fnName: 'resetIdentity: installId' });
+    assertUint8Array({
+      fnName: 'resetIdentity: dataSessionId',
+      value: dataSessionId,
+      expectedLength: 16,
+    });
+    assertNonZeroBytes({ bytes: dataSessionId, fnName: 'resetIdentity: dataSessionId' });
+    this.installId = installId;
+    this.userId = new Uint8Array(16);
+    this.dataSessionId = dataSessionId;
+    this.stampIdentity();
+  }
+
+  /**
+   * Continue under a new data session, for a host that starts one at
+   * runtime: a page forking its session. The install and user ids stay.
+   *
+   * @throws TypeError when the id is not a 16-byte buffer.
+   * @throws Error when the id is all-zero.
+   */
+  setDataSessionId(dataSessionId: Uint8Array): void {
+    assertUint8Array({ fnName: 'setDataSessionId', value: dataSessionId, expectedLength: 16 });
+    assertNonZeroBytes({ bytes: dataSessionId, fnName: 'setDataSessionId' });
+    this.dataSessionId = dataSessionId;
+    this.stampIdentity();
+  }
+
+  /**
+   * The in-batch always takes the identity the dispatcher holds, the
+   * sending batch only while it is empty: a sealed snapshot keeps the
+   * ids its events were collected under until the swap that reuses it.
+   */
+  private stampIdentity(): void {
+    const idle =
+      this.sendingBatch.byteSize() === 0 ? [this.inBatch, this.sendingBatch] : [this.inBatch];
+    for (const batch of idle) {
+      batch.installId = this.installId;
+      batch.userId = this.userId;
+      batch.dataSessionId = this.dataSessionId;
+    }
+  }
+
+  /**
    * Tag the current dispatcher's outgoing batches as belonging to a
    * QA tester. The name surfaces on the send-side after the next
    * swap and is consumed by the HTTP transport as the `K-Tester`
@@ -672,6 +742,7 @@ export type {
   AddEventStringItemsExchangeArgs,
   AddEventUint16x2Args,
   KEventDispatcherArgs,
+  ResetIdentityArgs,
   WaitForSignalArgs,
 } from './types/dispatcher';
 export { KEventDispatcher, THRESHOLDS };

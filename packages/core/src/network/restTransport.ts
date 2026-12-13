@@ -26,7 +26,8 @@
  * deliveries has to tell a batch the server took nothing out of from
  * one it accepted. A partial acceptance is warned about and a fully
  * rejected batch is reported at debug level, since the exit path makes
- * the duplicate case routine. Only the statuses the
+ * the duplicate case routine. A 429 or 503 (see `THROTTLE_STATUS`)
+ * -> `throttled`, carrying the `Retry-After` wait. Only the statuses the
  * backend documents as permanent rejections of the batch itself (see
  * {@link FATAL_STATUS}) -> `fatal`; every other status, and every
  * network failure, -> `retryable`. The default leans to `retryable`
@@ -58,6 +59,7 @@ import { joinEndpoint } from './helpers/joinEndpoint';
 import { mergeExtraHeaders } from './helpers/mergeExtraHeaders';
 import { releaseResponseBody } from './helpers/releaseResponseBody';
 import { resolveSdkTag } from './helpers/sdkTag';
+import { computeThrottleWaitMs, THROTTLE_STATUS } from './helpers/throttle';
 import { resolveTransportFetch } from './transportFetch';
 
 /**
@@ -166,6 +168,22 @@ async function readReceipt(response: Response): Promise<RestIngestReceipt | null
   return { received, accepted };
 }
 
+/** Classify a non-2xx response: `throttled`, `fatal`, or by default `retryable`. */
+function classifyErrorStatus(response: Response): TransportResult {
+  if (THROTTLE_STATUS.has(response.status)) {
+    /** Cross-origin, `Retry-After` reads as null unless the server lists it in `Access-Control-Expose-Headers`. */
+    return {
+      kind: 'throttled',
+      reason: `status ${response.status}`,
+      throttleWaitMs: computeThrottleWaitMs(response.headers.get('Retry-After')),
+    };
+  }
+  if (FATAL_STATUS.has(response.status)) {
+    return { kind: 'fatal', reason: `status ${response.status}` };
+  }
+  return { kind: 'retryable', reason: `status ${response.status}` };
+}
+
 class RestTransport implements Transport {
   readonly codecId = JSON_CODEC_ID;
 
@@ -242,10 +260,7 @@ class RestTransport implements Transport {
     } catch {
       /** Best-effort cleanup only; preserve the real HTTP outcome. */
     }
-    if (FATAL_STATUS.has(response.status)) {
-      return { kind: 'fatal', reason: `status ${response.status}` };
-    }
-    return { kind: 'retryable', reason: `status ${response.status}` };
+    return classifyErrorStatus(response);
   }
 
   /**

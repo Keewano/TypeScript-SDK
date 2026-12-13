@@ -29,6 +29,7 @@ import { isAbortError } from './helpers/isAbortError';
 import { joinEndpoint } from './helpers/joinEndpoint';
 import { mergeExtraHeaders } from './helpers/mergeExtraHeaders';
 import { releaseResponseBody } from './helpers/releaseResponseBody';
+import { reportThrottle } from './helpers/throttle';
 import { resolveTransportFetch } from './transportFetch';
 
 /**
@@ -74,7 +75,7 @@ const REGISTER_LIMITS = {
 async function getCustomEventMapStatus(
   args: GetCustomEventMapStatusArgs,
 ): Promise<CustomEventMapStatus> {
-  const { baseUrl, apiKey, version, signal, extraHeaders } = args;
+  const { baseUrl, apiKey, version, signal, extraHeaders, onThrottled } = args;
   assertHeaderValue({
     value: apiKey,
     fnName: 'getCustomEventMapStatus',
@@ -131,6 +132,7 @@ async function getCustomEventMapStatus(
    * caller and contradict the already-classified protocol result.
    */
   const result = mapStatusToCustomEventMapStatus(response.status);
+  reportThrottle(response, onThrottled);
   try {
     await releaseResponseBody(response);
   } catch {
@@ -174,7 +176,7 @@ function mapStatusToCustomEventMapStatus(status: number): CustomEventMapStatus {
  *   collapsing into `false`.
  */
 async function registerCustomEventMap(args: RegisterCustomEventMapArgs): Promise<boolean> {
-  const { baseUrl, apiKey, ceSet, signal, extraHeaders } = args;
+  const { baseUrl, apiKey, ceSet, signal, extraHeaders, onThrottled } = args;
   assertHeaderValue({
     value: apiKey,
     fnName: 'registerCustomEventMap',
@@ -246,6 +248,7 @@ async function registerCustomEventMap(args: RegisterCustomEventMapArgs): Promise
      * suspenders for the same invariant.
      */
     const ok = response.status === 200 || response.status === 201;
+    reportThrottle(response, onThrottled);
     try {
       await releaseResponseBody(response);
     } catch {

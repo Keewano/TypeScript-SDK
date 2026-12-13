@@ -7,7 +7,12 @@
 import type { CustomEventDef, CustomEventSet, TransportResult } from '@keewano/core';
 
 import type {
+  FollowRecordArgs,
+  MoveToIdentityArgs,
+  SealUnderOldIdentityArgs,
   SendBatchesAtExitArgs,
+  SwitchIdentityArgs,
+  TieSuffixesArgs,
   WarnIfConsentUnmovedArgs,
   WebKeewanoApi,
 } from './types/keewano';
@@ -57,8 +62,13 @@ import {
   reportWindowClose,
   reportWindowOpen,
   runSendLoop,
+  createFreshIdentifiers,
+  installIdForFile,
+  persistIdentifiers,
+  retireInstallId,
   setConsent as setConsentCore,
-  setUserId,
+  setUserId as setUserIdCore,
+  sweepRetiredInstallIds,
 } from '@keewano/core';
 
 import { guardAsync, guardSync } from './guard';
@@ -82,6 +92,7 @@ import {
   adoptableConsent,
   attachConsentSync,
   attachExitFlush,
+  attachIdentitySync,
   canSendAtExit,
   confirmExitSend,
   noteExitSend,
@@ -98,11 +109,17 @@ import {
   attachSessionReturn,
   claimPageSession,
   createSessionEnv,
+  forkPageSession,
   ingestExitJournal,
   journalExitTail,
+  journaledSuffixes,
+  newSessionIdentity,
+  ownerSuffixes,
   purgeExitJournal,
+  readSessionNext,
   rejoinExitJournal,
   releaseSession,
+  underRetiredLock,
   writeSessionRecord,
 } from './session';
 import { attachEnvironmentTracker, attachTrackers, detachAllTrackers } from './trackerPipeline';
@@ -290,6 +307,28 @@ function sanitizeCustomEventDefs(entries: ReadonlyArray<unknown>): CustomEventDe
 let activeShutdownPromise: Promise<void> | null = null;
 
 /**
+ * Resets requested and not yet complete, counted from the call itself:
+ * a `setUserId` made in the same tick as `resetState()` must already see
+ * the reset pending, and the runtime it would count on may not exist
+ * yet while init is in flight.
+ */
+let resetsPending = 0;
+
+/**
+ * Settles as the latest reset did. A call deferred behind it belongs to
+ * the identity that reset creates, so it must not apply after a reset
+ * that failed and left the old identity running.
+ */
+let lastReset: Promise<void> = Promise.resolve();
+
+/**
+ * The install ids this page moved away from, as recorded strings. A
+ * record carrying one of them was written by a page that had not seen
+ * the reset yet and is not followed.
+ */
+const retiredHere = new Set<string>();
+
+/**
  * Boot the SDK. Re-init warns and joins the in-flight promise. An
  * init during an in-flight `shutdown()` waits for the teardown first,
  * or the concluding teardown would kill the session the caller
@@ -383,16 +422,10 @@ async function startInit(config: WebKeewanoConfig): Promise<void> {
     fallback: queueStorage,
   });
   const endpoint = config.endpoint ?? WEB_DEFAULT_BASE_URL;
-  /**
-   * Web default: collect-and-hold. Unlike the device SDKs (which
-   * default to flowing immediately), a fresh origin boots `Pending` -
-   * events accumulate on the client but nothing ships until the host
-   * signals `setUserConsent(true)`; a deny deletes the held data.
-   */
   const requireUserConsent = resolveRequireUserConsent({
     requireUserConsent: config.requireUserConsent,
     requirePlayerConsent: config.requirePlayerConsent,
-    fallback: true,
+    fallback: false,
   });
 
   const [identifiers, consentState, testUserName] = await Promise.all([
@@ -507,11 +540,26 @@ async function startInit(config: WebKeewanoConfig): Promise<void> {
       preSdkInFlight: null,
       customEventSet,
       lastSealed: [],
+      lastSealedSuffix: session.suffix,
       requestExitFlush: () => undefined,
       exitHolds: new Map<string, number>(),
       exitHoldWake: undefined,
+      identityOp: Promise.resolve(),
     };
     setRuntime(runtime);
+    /**
+     * A session the record ties to another install id ends here:
+     * continuing it would put this page's batches, sealed under the
+     * running identity, behind the install id the record ties the
+     * session to. A session tied to the running identity continues: a
+     * page records its own forks that way so a reset beside it cannot
+     * claim them.
+     */
+    const recorded = storage.readRetiredIdsSync().get(session.suffix);
+    if (session.continuing && recorded !== undefined && !sameBytes(recorded, runtime.installId)) {
+      releaseSession({ session, next: runtime.nextBatchNum });
+      forkPageSession({ runtime });
+    }
     /**
      * The seed may have raised the count past the claim's, and an init
      * that fails from here on releases the session from the tab record.
@@ -567,7 +615,17 @@ async function startInit(config: WebKeewanoConfig): Promise<void> {
       }),
     );
     runtime.detachFns.push(attachConsentSync({ runtime }));
+    await sweepRetiredIds(runtime);
     startSendLoop(runtime);
+    /** After the loop: a switch before it would restart a loop the init then started again. */
+    runtime.detachFns.push(
+      attachIdentitySync({
+        runtime,
+        onAdopt: (identifiers) => {
+          followRecord({ runtime, identifiers });
+        },
+      }),
+    );
   } catch (err: unknown) {
     /** A claim left held would make the next page of the tab start a new session. */
     abortPageSession(session);
@@ -761,6 +819,13 @@ function startSendLoop(runtime: WebSdkRuntime): void {
       endpoint: runtime.endpoint,
       apiKey: runtime.config.apiKey,
       installId: runtime.installId,
+      /** Read per batch: a reset here or in another page changes both the record and the runtime. */
+      installIdForBatch: (_batch, path) =>
+        installIdForFile({
+          path,
+          retired: runtime.storage.readRetiredIdsSync(),
+          current: runtime.installId,
+        }),
       /** Pending while an exit-sent copy is held; see {@link sendLoopConsent}. */
       getConsent: () => sendLoopConsent(getRuntime()),
       getNextBatchNum: () => allocBatchNum(getRuntime()),
@@ -844,6 +909,7 @@ async function performShutdown(): Promise<void> {
   if (runtime === null) {
     return;
   }
+  await runtime.identityOp.catch(() => undefined);
   runtime.sendLoopAbort.abort();
   if (runtime.sendLoopPromise !== null) {
     await runtime.sendLoopPromise;
@@ -1025,8 +1091,8 @@ async function setUserConsent(granted: boolean): Promise<void> {
   }
   /**
    * Delivery is open after this call - a fresh grant (the main path
-   * of the web collect-and-hold default) or a no-op on an already-
-   * open state. Wake the loop so held data ships now instead of
+   * on a page that requires consent) or a no-op on an already-open
+   * state. Wake the loop so held data ships now instead of
    * waiting out the idle window: the visitor may close the tab
    * seconds after the banner click. Waking can never ship gated
    * data - the loop re-reads the gate before every pass.
@@ -1037,11 +1103,312 @@ async function setUserConsent(granted: boolean): Promise<void> {
 }
 
 /** The single host-facing facade; see {@link WebKeewanoApi} for the method contract. */
+/**
+ * The suffixes a batch of the running identity may still carry: this
+ * page's own session, the sessions other pages of the site hold, the
+ * exit journal of pages that closed, and the files in the shared queue.
+ * A page on the memory fallback sees only its own files, so it reads
+ * none: they carry its own suffix anyway.
+ */
+async function suffixesInUse(runtime: WebSdkRuntime): Promise<string[]> {
+  const area = runtime.session.env.localStorage;
+  const files =
+    runtime.queueStorage instanceof IndexedDbStorageAdapter
+      ? await listBatches({ storage: runtime.queueStorage, dir: BATCHES_DIR })
+      : [];
+  return [
+    runtime.batchFilenameSuffix,
+    ...ownerSuffixes(runtime.session.env),
+    ...(area === null ? [] : journaledSuffixes(area)),
+    ...files.map((file) => file.filenameSuffix ?? ''),
+  ];
+}
+
+/** Tie `suffixes` to `installId` in the shared record, under the origin's lock on it. */
+function tieSuffixes({ runtime, installId, suffixes }: TieSuffixesArgs): Promise<void> {
+  return underRetiredLock({
+    env: runtime.session.env,
+    run: () =>
+      retireInstallId({
+        storage: runtime.storage,
+        retired: runtime.storage.readRetiredIdsSync(),
+        installId,
+        suffixes,
+      }),
+  });
+}
+
+/**
+ * Drop the record entries nothing refers to any more. Only a page on
+ * the shared queue can tell: on the memory fallback the queue it sees
+ * is its own, and an entry it finds no file for may have one in the
+ * shared queue. A listing that fails sweeps nothing either.
+ */
+async function sweepRetiredIds(runtime: WebSdkRuntime): Promise<void> {
+  if (!(runtime.queueStorage instanceof IndexedDbStorageAdapter)) return;
+  let present: string[];
+  try {
+    present = await suffixesInUse(runtime);
+  } catch {
+    return;
+  }
+  await underRetiredLock({
+    env: runtime.session.env,
+    run: () =>
+      sweepRetiredInstallIds({
+        storage: runtime.storage,
+        retired: runtime.storage.readRetiredIdsSync(),
+        present,
+      }),
+  });
+}
+
+/**
+ * Continue as a new install with no user, for a site whose user logged
+ * out: the next user must not join the old install id. What the old
+ * identity collected is sealed and queued under it first, and every
+ * session still carrying it, this page's own, the ones other pages
+ * hold, the exit journal and the queue, is tied to it in the record
+ * every page shares, so it all still ships under the old install and
+ * user ids. Then the page moves to a new session that opens with the
+ * launch events, records that session under the new identity, and
+ * publishes the new pair; the other open pages of the site follow
+ * through the record. The onboarding milestone counters start over;
+ * the consent record and the QA test-user marker stay.
+ *
+ * Resolves once the new pair is recorded and running; a logout flow
+ * that navigates away should await it. Serialized with other resets
+ * and with shutdown; before init it logs and resolves, like every call
+ * on this facade. A `setUserId` made while it is in progress applies to
+ * the new identity once it completes.
+ */
+async function resetState(): Promise<void> {
+  resetsPending += 1;
+  const reset = queueReset().finally(() => {
+    resetsPending -= 1;
+  });
+  lastReset = reset;
+  /** Handled here as well, so a host that drops the returned promise sees no unhandled rejection. */
+  reset.catch(() => undefined);
+  return reset;
+}
+
+async function queueReset(): Promise<void> {
+  if (activeShutdownPromise !== null) {
+    try {
+      await activeShutdownPromise;
+    } catch {
+      /** A failed shutdown still leaves no runtime to reset. */
+    }
+  }
+  const pending = getInitPromise();
+  if (pending !== null) {
+    try {
+      await pending;
+    } catch {
+      /** A failed init leaves no runtime to reset; reported below. */
+    }
+  }
+  const runtime = getRuntimeOrNull();
+  if (runtime === null) {
+    console.error('Keewano.resetState: no runtime; identity not reset.');
+    return;
+  }
+  return adoptIdentity({ runtime, identifiers: createFreshIdentifiers(), persist: true });
+}
+
+/**
+ * Another page rewrote the shared record. A pair carrying an install id
+ * this page retired is stale: a page that had not seen the reset yet
+ * wrote its old install id back with a user id. Publishing the current
+ * pair again puts the record right and lets that page follow. During a
+ * shutdown nothing is adopted: the runtime is on its way out. The record
+ * is judged once the identity changes already under way on this page
+ * are done: judged on arrival, a record naming the install id one of
+ * them is about to retire would be adopted after it.
+ */
+function followRecord({ runtime, identifiers }: FollowRecordArgs): void {
+  if (activeShutdownPromise !== null || getRuntimeOrNull() !== runtime) return;
+  const op = runtime.identityOp
+    .catch(() => undefined)
+    .then(() => settleRecord({ runtime, identifiers }));
+  runtime.identityOp = op;
+  op.catch((err: unknown) => {
+    console.error('Keewano: identity of another page not adopted.', err);
+  });
+}
+
+async function settleRecord({ runtime, identifiers }: FollowRecordArgs): Promise<void> {
+  if (activeShutdownPromise !== null || getRuntimeOrNull() !== runtime) return;
+  if (retiredHere.has(uuidBytesToString(identifiers.installId))) {
+    try {
+      await persistIdentifiers({
+        storage: runtime.storage,
+        identifiers: { installId: runtime.installId, userId: runtime.userId },
+      });
+    } catch (err: unknown) {
+      console.error('Keewano: identity record not restored.', err);
+    }
+    return;
+  }
+  await switchIdentity({ runtime, identifiers, persist: false });
+}
+
+/** Queue the switch behind any identity change already under way. */
+function adoptIdentity(args: SwitchIdentityArgs): Promise<void> {
+  const { runtime } = args;
+  const op = runtime.identityOp.catch(() => undefined).then(() => switchIdentity(args));
+  runtime.identityOp = op;
+  return op;
+}
+
+/**
+ * The loop is stopped before anything changes hands, so no send in
+ * flight can pair the old files with the new install id. Everything
+ * the old identity still owns is tied to it while reports keep landing
+ * in its in-batch; then that batch is sealed and the switch, with the
+ * launch burst, runs inside the seal in one synchronous step, so every
+ * report made before it ships under the old identity, the new session
+ * cannot open with anything but APP_LAUNCH, and no exit flush can land
+ * between them. The new session is recorded under the new identity
+ * before the fork claims it, so a page resetting beside this one cannot
+ * tie it to the old identity, and again once claimed, in case a sweep
+ * dropped the entry of a session that had no holder and no file yet.
+ * Both happen before the pair is published, so no page ever meets the
+ * pair without the record that explains it. The loop comes back
+ * whatever happened in between, as long as this runtime is still the
+ * live one.
+ */
+async function switchIdentity({
+  runtime,
+  identifiers,
+  persist,
+}: SwitchIdentityArgs): Promise<void> {
+  if (!persist && sameBytes(runtime.installId, identifiers.installId)) return;
+  const retiring = runtime.installId;
+  runtime.sendLoopAbort.abort();
+  if (runtime.sendLoopPromise !== null) {
+    await runtime.sendLoopPromise;
+  }
+  runtime.dispatcher.cancelPendingWait();
+  try {
+    /**
+     * A page resetting ties everything still under the old identity to
+     * it, the sessions other pages hold included: none of them has the
+     * new identity yet. A page following a reset ties only its own
+     * session: the others may hold sessions of the new identity already.
+     */
+    await tieSuffixes({
+      runtime,
+      installId: retiring,
+      suffixes: persist ? await suffixesInUse(runtime) : [runtime.batchFilenameSuffix],
+    });
+    const identity = newSessionIdentity();
+    await tieSuffixes({ runtime, installId: identifiers.installId, suffixes: [identity.suffix] });
+    await sealUnderOldIdentity({
+      runtime,
+      afterSwap: () => moveToIdentity({ runtime, identifiers, retiring, identity }),
+    });
+    await tieSuffixes({
+      runtime,
+      installId: identifiers.installId,
+      suffixes: [runtime.batchFilenameSuffix],
+    });
+    if (persist) await persistIdentifiers({ storage: runtime.storage, identifiers });
+  } finally {
+    if (getRuntimeOrNull() === runtime) {
+      runtime.sendLoopAbort = new AbortController();
+      startSendLoop(runtime);
+    }
+  }
+}
+
+/**
+ * Seal what the old identity collected and run the switch inside the
+ * seal: the persist swaps the in-batch out and runs `afterSwap` before
+ * its write, so the sealed batch is queued under the old session's
+ * suffix and numbering while the in-batch already belongs to the new
+ * session, and no report can land between the two. The old session is
+ * released once its last batch has its numbers. A refused consent has
+ * nothing to seal: the buffers are purged and the switch runs at once.
+ */
+async function sealUnderOldIdentity({
+  runtime,
+  afterSwap,
+}: SealUnderOldIdentityArgs): Promise<void> {
+  const old = { ...runtime.session };
+  if (consentGate(runtime.consentState) === 'delete') {
+    const next = runtime.nextBatchNum;
+    await purgeRevokedData({
+      dispatcher: runtime.dispatcher,
+      deleteQueued: () => deleteQueuedBatches(runtime),
+    });
+    afterSwap();
+    releaseSession({ session: old, next });
+    return;
+  }
+  let next = Math.max(runtime.nextBatchNum, readSessionNext(runtime.session) ?? 0);
+  await persistQueuedBatches({
+    runtime,
+    allocBatchNum: () => {
+      const n = next;
+      next += 1;
+      return n;
+    },
+    filenameSuffix: old.suffix,
+    afterSwap,
+  });
+  releaseSession({ session: old, next });
+}
+
+/** The in-memory switch, in one synchronous step: no report can land between its lines. */
+function moveToIdentity({ runtime, identifiers, retiring, identity }: MoveToIdentityArgs): void {
+  retiredHere.add(uuidBytesToString(retiring));
+  forkPageSession({ runtime, identity });
+  runtime.session.left = false;
+  runtime.dispatcher.resetIdentity({
+    installId: identifiers.installId,
+    dataSessionId: runtime.dataSessionId,
+  });
+  runtime.installId = identifiers.installId;
+  runtime.userId = new Uint8Array(UUID_SIZE);
+  runtime.onboardingCounters.clear();
+  stampNowOnDispatcher(runtime.dispatcher);
+  attachEnvironmentTracker(runtime);
+}
+
+const UUID_SIZE = 16;
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, index) => byte === b[index]);
+}
+
+/**
+ * A user id handed in while a reset is pending belongs to the identity
+ * the reset creates, so the call waits for it; applied at once, it
+ * would stamp the old user's last events with the next user and be
+ * discarded by the reset.
+ */
+function setUserId(userId: string | bigint): void {
+  if (resetsPending === 0) {
+    setUserIdCore(userId);
+    return;
+  }
+  lastReset
+    .then(() => {
+      setUserIdCore(userId);
+    })
+    .catch((err: unknown) => {
+      console.error('Keewano.setUserId: not applied after the reset.', err);
+    });
+}
+
 const Keewano: WebKeewanoApi = {
   init: guardAsync({ name: 'init', fn: init }),
   shutdown: guardAsync({ name: 'shutdown', fn: shutdown }),
   isReady,
   setUserId: guardSync({ name: 'setUserId', fn: setUserId }),
+  resetState: guardAsync({ name: 'resetState', fn: resetState }),
   setUserConsent: guardAsync({ name: 'setUserConsent', fn: setUserConsent }),
   markAsTestUser: guardSync({ name: 'markAsTestUser', fn: markAsTestUser }),
   reportButtonClick: guardSync({ name: 'reportButtonClick', fn: reportButtonClick }),

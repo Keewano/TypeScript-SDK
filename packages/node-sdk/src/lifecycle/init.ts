@@ -9,10 +9,10 @@
  * part of that burst and stays out with it: it opens a session for an
  * app instance, and the relay is not one - its install id is the
  * project, its user id the no-user marker, and one session id covers
- * every batch it ships for every user. Emitted per process it would
+ * every batch it ships for every entity. Emitted per process it would
  * open a session for nobody; emitted per batch it would open the same
- * session again on every report of every user. All user-facing events
- * arrive later through `Keewano.reportUserBatch`. Boot's only
+ * session again on every report of every entity. All entity-facing events
+ * arrive later through `Keewano.reportEntityBatch`. Boot's only
  * async step is one read of the batches directory to seed the batchNum
  * counter past whatever a prior run left behind; `init` resolves once
  * the runtime is installed and the send loop is running.
@@ -46,7 +46,11 @@ import { resolveInstallId } from './helpers/installId';
 import { serializeLifecycle } from './helpers/serialize';
 import { resolveShutdownGraceMs } from './helpers/shutdownGrace';
 import { resolveStorage } from './helpers/storage';
-import { resolveFlushIntervalMs, resolveMaxUsers, resolveUserIdleMs } from './helpers/userLimits';
+import {
+  resolveFlushIntervalMs,
+  resolveMaxEntities,
+  resolveEntityIdleMs,
+} from './helpers/entityLimits';
 import { startIdleSweep } from './idleSweep';
 import { enqueueSealedBatches } from './persistSealed';
 import { startProcessDir } from './processDir';
@@ -143,11 +147,11 @@ async function startInit(config: NodeKeewanoConfig): Promise<void> {
   const endpoint = config.endpoint ?? KEEWANO_DEFAULT_BASE_URL;
   /**
    * `installId` is the process install id: the project id from the API-key
-   * JWT (or the `installId` override). A batch that belongs to an end user
-   * ships that user's id as `K-InstallId` instead (see `batchInstallId`),
+   * JWT (or the `installId` override). A batch that belongs to an entity
+   * ships that entity's id as `K-InstallId` instead (see `batchInstallId`),
    * so this one reaches the wire only for a batch the process emits for
    * itself. `userId` is the all-zero "no user" marker: the inert dispatcher
-   * never attributes a batch (per-user batches carry their own id). Only
+   * never attributes a batch (per-entity batches carry their own id). Only
    * `dataSessionId` is real: one per init, shared by every batch this
    * process ships.
    */
@@ -164,8 +168,8 @@ async function startInit(config: NodeKeewanoConfig): Promise<void> {
    * The queues hand every sealed batch straight to the persistence chain;
    * `runtime` is assigned below, before any event can reach a queue.
    */
-  const users = new KMultiUserDispatcher({
-    maxUsers: resolveMaxUsers(config.maxUsers),
+  const entities = new KMultiUserDispatcher({
+    maxUsers: resolveMaxEntities({ value: config.maxEntities, deprecated: config.maxUsers }),
     customEventsVersion: config.customEventSet?.version ?? 0,
     onSealed: (sealed) => {
       void enqueueSealedBatches({ runtime, sealed });
@@ -189,8 +193,11 @@ async function startInit(config: NodeKeewanoConfig): Promise<void> {
     batchesDir,
     processDir,
     dispatcher,
-    users,
-    userIdleMs: resolveUserIdleMs(config.userIdleMs),
+    entities,
+    entityIdleMs: resolveEntityIdleMs({
+      value: config.entityIdleMs,
+      deprecated: config.userIdleMs,
+    }),
     flushIntervalMs: resolveFlushIntervalMs(config.flushIntervalMs),
     installId,
     userId,

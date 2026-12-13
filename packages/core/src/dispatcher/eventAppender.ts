@@ -145,6 +145,10 @@ class EventAppender {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw new TypeError('addEventFloat32: not a finite number');
     }
+    // A finite double past the float32 range would otherwise encode as Infinity.
+    if (!Number.isFinite(Math.fround(value))) {
+      throw new RangeError(`addEventFloat32: out of range ${value}`);
+    }
     const timestamp = this.resolveHeader(eventId);
     this.target().addEventFloat32({ eventId, timestamp, value });
     this.afterAppend();

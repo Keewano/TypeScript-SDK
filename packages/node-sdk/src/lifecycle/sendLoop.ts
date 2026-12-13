@@ -3,8 +3,8 @@
  * batch-number state into the core `runSendLoop` and stashes the resulting
  * promise on the runtime so shutdown can await it.
  *
- * Relay specifics: `K-InstallId` is resolved per batch (the end user's id
- * for a user batch, the process install id otherwise, see
+ * Relay specifics: `K-InstallId` is resolved per batch (the entity's id
+ * for an entity batch, the process install id otherwise, see
  * `batchInstallId`), and consent is pinned to `NotRequired` so the gate
  * always permits the send (the server does not gate on end-user consent).
  */
@@ -39,8 +39,8 @@ function startSendLoop(runtime: NodeRuntime): void {
      * on a queue that could not ship rather than waiting out its grace.
      * The depth comes from disk. See passTicker.
      */
-    onPassEnd: () => {
-      notifyPass(runtime);
+    onPassEnd: ({ throttledForMs }) => {
+      notifyPass(runtime, throttledForMs);
     },
     ...(runtime.customEventSet === undefined ? {} : { customEventSet: runtime.customEventSet }),
     ...(runtime.config.getExtraHeaders === undefined

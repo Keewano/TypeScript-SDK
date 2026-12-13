@@ -1,7 +1,7 @@
 /**
  * Payload value for a custom event. The concrete shape required
  * depends on the event's declared `CustomEventType`:
- *   String -> string; UnsignedInt / PriceInUSDCents -> number;
+ *   String -> string; UnsignedInt / PriceInUSDCents / Int / Float -> number;
  *   Timestamp -> Date or Unix-seconds number; Bool -> boolean;
  *   UnsignedShortVec2 -> { x, y }; None -> omit the value.
  */

@@ -22,6 +22,7 @@ export type {
   AddEventStringArgs,
   AddEventUint16x2Args,
   KEventDispatcherArgs,
+  ResetIdentityArgs,
   WaitForSignalArgs,
 } from './dispatcher';
 export { KBatch } from './batch';

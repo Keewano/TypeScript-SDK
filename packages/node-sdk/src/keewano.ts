@@ -4,16 +4,16 @@
  * implementation detail.
  *
  * The Node SDK runs in relay mode: one server process reports on behalf of
- * many end users. There is no global "current user" and no process
+ * many entities. There is no global "current entity" and no process
  * self-telemetry, so the surface is just boot, tear down, and emit one
- * user's batch at a time.
+ * entity's batch at a time.
  *
  * Lifecycle:
  *   `Keewano.init(config)` installs the runtime and starts the send loop;
  *   its only async step is seeding the batchNum counter from the batches
  *   directory. Re-init warns and no-ops. `Keewano.shutdown()` aborts the
- *   send loop and clears the runtime. `Keewano.reportUserBatch(args)`
- *   emits one batch for a single end user through the reporter handed to
+ *   send loop and clears the runtime. `Keewano.reportEntityBatch(args)`
+ *   emits one batch for a single entity through the reporter handed to
  *   its build callback.
  *
  * Versus the React Native SDK this facade attaches no UI auto-trackers and
@@ -41,6 +41,7 @@ import {
   reportOnboardingMilestone,
   reportSubscriptionItemsGranted,
   reportSubscriptionRevenue,
+  reportEntityBatch,
   reportUserBatch,
   shutdown,
 } from './lifecycle';
@@ -60,6 +61,7 @@ const Keewano: NodeKeewanoApi = {
   init,
   shutdown,
   isReady,
+  reportEntityBatch,
   reportUserBatch,
   reportOnboardingMilestone,
   reportABTestGroupAssignment,

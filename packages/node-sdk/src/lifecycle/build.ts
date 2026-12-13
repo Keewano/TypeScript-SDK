@@ -15,7 +15,7 @@ import { MS_PER_SECOND } from './helpers/constants';
  * Construct a Node dispatcher. Used for both the inert send-loop dispatcher
  * (built at init, which never accumulates events and only drives the loop's
  * idle wait / wake mechanism and is the swap-restore target) and the
- * per-user batch dispatcher (built per `reportUserBatch`). Seeds the
+ * per-entity batch dispatcher (built per `reportEntityBatch`). Seeds the
  * custom-events version on both batch buffers so the persisted batch
  * carries the right hash. The dispatcher `unref`s its idle timer so it
  * never keeps the process alive.
@@ -53,8 +53,8 @@ function buildRuntime({
   batchesDir,
   processDir,
   dispatcher,
-  users,
-  userIdleMs,
+  entities,
+  entityIdleMs,
   flushIntervalMs,
   installId,
   userId,
@@ -69,8 +69,8 @@ function buildRuntime({
     processDir,
     dispatcher,
     loopDispatcher: dispatcher,
-    users,
-    userIdleMs,
+    entities,
+    entityIdleMs,
     flushIntervalMs,
     idleSweep: null,
     persistChain: Promise.resolve(true),

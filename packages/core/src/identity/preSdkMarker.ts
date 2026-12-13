@@ -31,4 +31,13 @@ async function markPreSdkRegistered(args: PreSdkMarkerArgs): Promise<void> {
   await storage.writeFile({ path: PRE_SDK_REG_FILENAME, bytes: MARKER_BYTES });
 }
 
-export { isPreSdkRegistered, markPreSdkRegistered };
+/**
+ * Forget that the date was reported: a reset makes the install a new
+ * one, and the next user may report theirs.
+ */
+async function clearPreSdkMarker(args: PreSdkMarkerArgs): Promise<void> {
+  const { storage } = args;
+  await storage.deleteFile({ path: PRE_SDK_REG_FILENAME });
+}
+
+export { clearPreSdkMarker, isPreSdkRegistered, markPreSdkRegistered };

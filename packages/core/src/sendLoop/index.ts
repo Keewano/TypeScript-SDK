@@ -8,6 +8,7 @@
 
 export type {
   DropInMemoryBatchesArgs,
+  OnPassEndArgs,
   OnShipPassArgs,
   PurgeRevokedDataArgs,
   PersistAccumulatedBatchArgs,

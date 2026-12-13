@@ -4,7 +4,7 @@ Platform-agnostic core for the Keewano TypeScript SDK: wire-protocol encoding, t
 
 ## Documentation
 
-See the [documentation](https://github.com/Keewano/TypeScript-SDK/blob/main/docs/README.md). Install a platform package instead of this one - [`@keewano/react-native-sdk`](https://www.npmjs.com/package/@keewano/react-native-sdk) (bare React Native), [`@keewano/react-native-expo-sdk`](https://www.npmjs.com/package/@keewano/react-native-expo-sdk) (Expo), [`@keewano/node-sdk`](https://www.npmjs.com/package/@keewano/node-sdk) (Node.js server relay), or [`@keewano/web-sdk`](https://www.npmjs.com/package/@keewano/web-sdk) (browsers).
+See the [documentation](https://docs.keewano.com/sdks/typescript-sdk). Install a platform package instead of this one - [`@keewano/react-native-sdk`](https://www.npmjs.com/package/@keewano/react-native-sdk) (bare React Native), [`@keewano/react-native-expo-sdk`](https://www.npmjs.com/package/@keewano/react-native-expo-sdk) (Expo), [`@keewano/node-sdk`](https://www.npmjs.com/package/@keewano/node-sdk) (Node.js server relay), or [`@keewano/web-sdk`](https://www.npmjs.com/package/@keewano/web-sdk) (browsers).
 
 ## What's inside
 

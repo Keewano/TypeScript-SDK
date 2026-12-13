@@ -1,13 +1,10 @@
 # @keewano/web-sdk
 
-Keewano analytics SDK for web browsers.
+Keewano analytics SDK for web browsers. It runs inside your page, tracks the usual behaviour
+automatically, and posts events to the JSON ingestion API.
 
-## Documentation
-
-See the [documentation](https://github.com/Keewano/TypeScript-SDK/blob/main/docs/README.md)
-for configuration, automatic tracking, and the full API. For generating a
-custom-event schema, see the
-[codegen reference](https://github.com/Keewano/TypeScript-SDK/blob/main/docs/codegen.md).
+No SDK call can throw into your page - every `Keewano.*` method is wrapped, and an internal
+failure is reported with `console.error` and never propagates.
 
 ## Install
 
@@ -21,7 +18,7 @@ npm install @keewano/web-sdk
 import { Keewano } from '@keewano/web-sdk';
 
 Keewano.init({ apiKey: 'YOUR_API_KEY' });
-Keewano.reportButtonClick('Play');
+Keewano.reportButtonClick('Checkout');
 ```
 
 Or via the script snippet (CDN, no build step). The stub defines the
@@ -34,12 +31,12 @@ queued and replayed in order once it arrives. Calls made before
 <!-- prettier-ignore -->
 ```html
 <script>
-  window.keewano=window.keewano||function(){var k={q:[],v:1},m="init shutdown isReady setUserId setUserConsent markAsTestUser reportButtonClick reportWindowOpen reportWindowClose reportOnboardingMilestone reportABTestGroupAssignment reportInAppPurchase reportInAppPurchaseItemsGranted reportAdOffered reportAdRevenue reportAdItemsGranted reportSubscriptionRevenue reportSubscriptionItemsGranted reportItemsExchange reportItemsReset reportInstallCampaign reportGameLanguage reportCustomEvent logError".split(" ");for(var i=0;i<m.length;i++)(function(n){k[n]=function(){k.q.push([n].concat([].slice.call(arguments)))}})(m[i]);return k}();
+  window.keewano=window.keewano||function(){var k={q:[],v:1},m="init shutdown isReady setUserId resetState setUserConsent markAsTestUser reportButtonClick reportWindowOpen reportWindowClose reportOnboardingMilestone reportABTestGroupAssignment reportInAppPurchase reportInAppPurchaseItemsGranted reportAdOffered reportAdRevenue reportAdItemsGranted reportSubscriptionRevenue reportSubscriptionItemsGranted reportItemsExchange reportItemsReset reportInstallCampaign reportGameLanguage reportCustomEvent logError".split(" ");for(var i=0;i<m.length;i++)(function(n){k[n]=function(){k.q.push([n].concat([].slice.call(arguments)))}})(m[i]);return k}();
 </script>
 <script async src="https://unpkg.com/@keewano/web-sdk@VERSION/dist/browser/keewano.iife.js"></script>
 <script>
   keewano.init({ apiKey: 'YOUR_API_KEY' });
-  keewano.reportButtonClick('Play');
+  keewano.reportButtonClick('Checkout');
 </script>
 ```
 
@@ -78,9 +75,15 @@ more than once, and the backend deduplicates them.
 
 ## Consent
 
-By default the web SDK collects and holds: events accumulate on the
-client from the first moment, but nothing is sent until the page
-signals consent. Wire your consent banner to one call:
+By default events flow immediately. Where the visitor must consent
+first, turn the gate on: events then accumulate on the client from the
+first moment, but nothing is sent until the page signals consent.
+
+```ts
+Keewano.init({ apiKey: 'YOUR_API_KEY', requireUserConsent: true });
+```
+
+Wire your consent banner to one call:
 
 ```ts
 Keewano.setUserConsent(true); // grant: held data ships, delivery starts
@@ -93,17 +96,30 @@ persists across visits, and a later call changes it: `false` after a
 grant deletes everything held and stops delivery, `true` after a
 refusal resumes it - the same rule the device SDKs follow.
 
-Where no consent requirement applies, opt out of the gate and events
-flow immediately:
-
-```ts
-Keewano.init({ apiKey: 'YOUR_API_KEY', requireUserConsent: false });
-```
-
 All SDK state (identity, consent, the session, the event queue) lives in
 first-party storage on your origin - localStorage, sessionStorage,
 first-party cookies, and IndexedDB. The SDK sets no third-party cookies,
 and at runtime it talks to nothing but the Keewano ingress.
+
+## Custom events
+
+For events specific to your product beyond the built-in set, see
+[Custom Events Codegen](https://docs.keewano.com/sdks/keewano-codegen) and use the `web` target.
+
+## Documentation
+
+|                                                                                       |                                                                                                                      |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| [Browser (Web SDK)](https://docs.keewano.com/sdks/typescript-sdk/web)                 | The full browser guide - Content Security Policy, multi-tab behaviour, page-close handling, storage lifetime, limits |
+| [Configuration](https://docs.keewano.com/sdks/typescript-sdk/configuration)           | Every `init` option                                                                                                  |
+| [Automatic Tracking](https://docs.keewano.com/sdks/typescript-sdk/automatic-tracking) | What is captured with no extra code                                                                                  |
+| [Event Types](https://docs.keewano.com/sdks/typescript-sdk/event-types)               | The full map of events                                                                                               |
+| [Windows and Buttons](https://docs.keewano.com/sdks/typescript-sdk/windows)           | Button clicks, windows, and popups                                                                                   |
+| [In-App Purchases](https://docs.keewano.com/sdks/typescript-sdk/in-app-purchases)     | Purchases and granted items                                                                                          |
+| [Ad Revenue](https://docs.keewano.com/sdks/typescript-sdk/ad-revenue)                 | Ad offers, revenue, and rewarded items                                                                               |
+| [Custom Events](https://docs.keewano.com/sdks/typescript-sdk/custom-events)           | Your own typed events                                                                                                |
+| [Privacy](https://docs.keewano.com/sdks/typescript-sdk/privacy)                       | Consent gate and opt-out                                                                                             |
+| [All TypeScript guides](https://docs.keewano.com/sdks/typescript-sdk)                 | Every guide shared by the TypeScript SDKs                                                                            |
 
 ## License
 

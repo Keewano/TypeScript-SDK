@@ -3,7 +3,7 @@
  *
  * runtime - The installed runtime; owns the storage, the persist chain
  *   and the loop dispatcher that is woken once the batches are on disk.
- * sealed - What one seal of a user queue handed over.
+ * sealed - What one seal of an entity queue handed over.
  */
 
 import type { SealedUserBatches } from '@keewano/core';

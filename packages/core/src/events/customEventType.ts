@@ -27,6 +27,8 @@
  * - Timestamp - uint32 LE Unix seconds (UTC) follows the event ID.
  * - UnsignedShortVec2 - two uint16 LE values follow the event ID.
  * - PriceInUSDCents - uint32 LE cents follows the event ID.
+ * - Int - int32 LE follows the event ID.
+ * - Float - float32 LE follows the event ID.
  *
  * Values are uint16 LE on the wire.
  */
@@ -38,27 +40,30 @@ const CustomEventType = {
   Timestamp: 4,
   UnsignedShortVec2: 5,
   PriceInUSDCents: 6,
+  Int: 7,
+  Float: 8,
 } as const;
 
 /**
  * First wire id assigned to custom events; the Nth declared event is
- * `2500 + N`. The server reserves ids 2000 and above for custom
- * events, so the whole derived range is valid on every transport.
+ * `2500 + N`, the same numbering every Keewano SDK and the codegen use.
  */
 const CUSTOM_EVENT_BASE = 2500;
 
 /**
- * Lowest id a custom event may claim.
+ * Lowest id a custom event may claim: the first generated id, so a
+ * hand-built set obeys the same range as a generated one.
  *
- * Everything below belongs to the built-in events. The generator never
- * assigns one, but a hand-built set or an edited generated module can
- * declare an id below the range and name one of them. Nothing
- * downstream would notice: the id travels as the event id, and a
- * custom payload filed under a built-in number is indistinguishable
- * from the real thing once it is on the wire. The server draws the
- * same line and says so when it refuses a map.
+ * Everything below belongs to the built-in events, which every Keewano
+ * SDK numbers from 0 to 2499. The generator never assigns one, but a
+ * hand-built set or an edited generated module can declare an id below
+ * the range and name one of them. Nothing downstream would notice: the
+ * id travels as the event id, and a custom payload filed under a
+ * built-in number is indistinguishable from the real thing once it is
+ * on the wire. The server refuses a map below this number, so this check
+ * is what keeps 0 to 2499 free for built-in events.
  */
-const CUSTOM_EVENT_MIN_ID = 2000;
+const CUSTOM_EVENT_MIN_ID = CUSTOM_EVENT_BASE;
 
 /**
  * Is `id` inside the range custom events may use?
@@ -100,6 +105,8 @@ const CUSTOM_EVENT_DATA_TYPE_NAME: Readonly<Record<number, string>> = {
   [CustomEventType.Timestamp]: 'timestamp',
   [CustomEventType.UnsignedShortVec2]: 'ushortvec2',
   [CustomEventType.PriceInUSDCents]: 'price_usd_cent',
+  [CustomEventType.Int]: 'int',
+  [CustomEventType.Float]: 'float',
 };
 
 export type { CustomEventTypeValue };

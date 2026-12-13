@@ -4,7 +4,8 @@
  * ingress protocol (`POST /in`, K-* headers), behavior-identical to
  * the pre-seam direct `sendBatch` path.
  *
- * Outcome mapping: a 2xx response classifies as `ok`; any non-2xx or
+ * Outcome mapping: a 2xx response classifies as `ok`; a 429 or 503 as
+ * `throttled`, carrying the `Retry-After` wait; any other non-2xx or
  * network failure classifies as `retryable` (the historical
  * `false`); cancellation (`AbortError` / `TimeoutError`) propagates
  * as a throw so the send loop can stop the pass without retrying a
@@ -33,9 +34,14 @@ class BinaryTransport implements Transport {
       };
     }
     let failure: string | null = null;
+    /** A holder, not a `let`: TS would keep a `let` narrowed to its initializer past the callback. */
+    const throttle: { throttleWaitMs?: number | null } = {};
     const ok = await sendBatch({
       onFailure: (reason) => {
         failure = reason;
+      },
+      onThrottled: (throttleWaitMs) => {
+        throttle.throttleWaitMs = throttleWaitMs;
       },
       baseUrl: ctx.endpoint,
       apiKey: ctx.apiKey,
@@ -61,7 +67,11 @@ class BinaryTransport implements Transport {
      * failure" cannot tell a wrong key from a wrong endpoint from a
      * host that is simply not up.
      */
-    return { kind: 'retryable', reason: failure ?? 'delivery failed with no reason reported' };
+    const reason = failure ?? 'delivery failed with no reason reported';
+    if (throttle.throttleWaitMs !== undefined) {
+      return { kind: 'throttled', reason, throttleWaitMs: throttle.throttleWaitMs };
+    }
+    return { kind: 'retryable', reason };
   }
 }
 

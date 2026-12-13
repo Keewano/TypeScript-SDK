@@ -1,9 +1,9 @@
 /**
  * Relay install-id resolution. The backend requires a non-zero
- * `K-InstallId` on every batch. A batch that belongs to an end user
- * carries that user's id as its install id: the server has no device of
- * its own, and the user is the install the data belongs to. A batch the
- * process emits for itself (no user) carries the project id embedded in
+ * `K-InstallId` on every batch. A batch that belongs to an entity
+ * carries that entity's id as its install id: the server has no device of
+ * its own, and the entity is the install the data belongs to. A batch the
+ * process emits for itself (no entity) carries the project id embedded in
  * the API-key JWT (the same token already identifies the project), or
  * `config.installId` when set; a key that is not a project JWT (e.g. a
  * test key) falls back to the all-zero id, in which case the backend
@@ -66,8 +66,8 @@ function resolveInstallId(config: Pick<NodeKeewanoConfig, 'apiKey' | 'installId'
 }
 
 /**
- * The `K-InstallId` for one persisted batch: the end user's id when the
- * batch belongs to a user, the process install id otherwise.
+ * The `K-InstallId` for one persisted batch: the entity's id when the
+ * batch belongs to an entity, the process install id otherwise.
  */
 function batchInstallId({ batch, processInstallId }: BatchInstallIdArgs): Uint8Array {
   const { userId } = batch.metadata;

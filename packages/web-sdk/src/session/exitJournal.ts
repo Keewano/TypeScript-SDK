@@ -106,33 +106,36 @@ function sealTail({ runtime, allocBatchNum }: JournalExitTailArgs): EncodedBatch
   return tail;
 }
 
-function writeJournal({ area, runtime, batches }: WriteJournalArgs): void {
+function writeJournal({ area, runtime, groups }: WriteJournalArgs): void {
   const entries = listJournal(area);
   let chars = entries.reduce((sum, entry) => sum + entry.chars, 0);
   let count = entries.length;
-  const ascending = [...batches].sort((a, b) => a.batchNum - b.batchNum);
-  for (const batch of ascending) {
-    const key = `${EXIT_JOURNAL.KEY_PREFIX}${String(batch.batchNum)}_${runtime.batchFilenameSuffix}`;
-    const value = utf8Decoder.decode(runtime.codec.serializeContainer(batch));
-    const replaced = entries.find((entry) => entry.key === key);
-    const nextChars = chars - (replaced?.chars ?? 0) + key.length + value.length;
-    const nextCount = count + (replaced === undefined ? 1 : 0);
-    if (nextChars > EXIT_JOURNAL.MAX_TOTAL_CHARS || nextCount > EXIT_JOURNAL.MAX_ENTRIES) return;
-    try {
-      area.setItem(key, value);
-    } catch {
-      return;
+  for (const { suffix, batches } of groups) {
+    const ascending = [...batches].sort((a, b) => a.batchNum - b.batchNum);
+    for (const batch of ascending) {
+      const key = `${EXIT_JOURNAL.KEY_PREFIX}${String(batch.batchNum)}_${suffix}`;
+      const value = utf8Decoder.decode(runtime.codec.serializeContainer(batch));
+      const replaced = entries.find((entry) => entry.key === key);
+      const nextChars = chars - (replaced?.chars ?? 0) + key.length + value.length;
+      const nextCount = count + (replaced === undefined ? 1 : 0);
+      if (nextChars > EXIT_JOURNAL.MAX_TOTAL_CHARS || nextCount > EXIT_JOURNAL.MAX_ENTRIES) return;
+      try {
+        area.setItem(key, value);
+      } catch {
+        return;
+      }
+      chars = nextChars;
+      count = nextCount;
     }
-    chars = nextChars;
-    count = nextCount;
   }
 }
 
 /**
  * Journal the page's tail as it is left: the batches of a persist whose
- * writes have not landed, and everything accumulated since, under
- * numbers taken from the session counter. Synchronous and never throws;
- * it runs inside `pagehide`, ahead of the session's release.
+ * writes have not landed, under the suffix they were sealed with, and
+ * everything accumulated since, under numbers taken from the session
+ * counter. Synchronous and never throws; it runs inside `pagehide`,
+ * ahead of the session's release.
  *
  * Consent is re-read from the record first, as the exit flush does.
  * Denied journals nothing and drops what the page holds.
@@ -152,7 +155,14 @@ function journalExitTail(args: JournalExitTailArgs): void {
       return;
     }
     const unconfirmed = runtime.dispatcher.hasPendingPersist ? runtime.lastSealed : [];
-    writeJournal({ area, runtime, batches: [...unconfirmed, ...sealTail(args)] });
+    writeJournal({
+      area,
+      runtime,
+      groups: [
+        { suffix: runtime.lastSealedSuffix, batches: unconfirmed },
+        { suffix: runtime.batchFilenameSuffix, batches: sealTail(args) },
+      ],
+    });
   } catch {
     /** A throw here would surface in the host page's own `pagehide`. */
   }
@@ -245,4 +255,16 @@ function purgeExitJournal({ area }: PurgeExitJournalArgs): void {
   for (const entry of entries) removeItem({ area, key: entry.key });
 }
 
-export { EXIT_JOURNAL, ingestExitJournal, journalExitTail, purgeExitJournal, rejoinExitJournal };
+/** The session suffixes with batches still in the journal, one per entry. */
+function journaledSuffixes(area: WebStorageAreaLike): string[] {
+  return listJournal(area).map((entry) => entry.suffix);
+}
+
+export {
+  EXIT_JOURNAL,
+  ingestExitJournal,
+  journalExitTail,
+  journaledSuffixes,
+  purgeExitJournal,
+  rejoinExitJournal,
+};

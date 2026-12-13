@@ -219,4 +219,4 @@ async function persistIdentifiers(args: PersistIdentifiersArgs): Promise<void> {
   });
 }
 
-export { isAllZeroUuid, loadOrInitIdentifiers, persistIdentifiers };
+export { createFreshIdentifiers, isAllZeroUuid, loadOrInitIdentifiers, persistIdentifiers };

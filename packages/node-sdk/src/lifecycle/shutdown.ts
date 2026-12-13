@@ -4,8 +4,8 @@
  * dispatcher is no longer racing a live tick, cancels the idle timer,
  * and clears the runtime singleton.
  *
- * What is in memory is the user queues: events reported through the
- * per-user API wait there for the idle window or the cut threshold, and
+ * What is in memory is the entity queues: events reported through the
+ * per-entity API wait there for the idle window or the cut threshold, and
  * a process that exits would take them along. So teardown first seals
  * every queue onto disk, then gives the disk queue a bounded chance to
  * leave - a long-lived server has a loop that will ship it, a script has
@@ -31,7 +31,7 @@ import { stopReaper } from './reaper';
 const LOOP_EXIT_WAIT_MS = 2000;
 
 /**
- * How long teardown waits for the writes of sealed user queues, and for
+ * How long teardown waits for the writes of sealed entity queues, and for
  * the release of the process directory.
  *
  * The same reasoning as above: a local disk write takes milliseconds, a
@@ -80,7 +80,7 @@ async function doShutdown(): Promise<void> {
    */
   stopIdleSweep(runtime);
   stopReaper(runtime);
-  runtime.users.sealAll();
+  runtime.entities.sealAll();
   await within(runtime.persistChain, PERSIST_WAIT_MS);
   await shipQueuedBeforeExit(runtime, runtime.shutdownGraceMs);
   runtime.sendLoopAbort.abort();
@@ -105,7 +105,7 @@ async function doShutdown(): Promise<void> {
    * the storage and the persistence chain reachable.
    */
   clearRuntime();
-  runtime.users.sealAll();
+  runtime.entities.sealAll();
   await within(runtime.persistChain, PERSIST_WAIT_MS);
   if (runtime.processDir !== null) {
     await within(stopProcessDir(runtime.processDir), PERSIST_WAIT_MS);

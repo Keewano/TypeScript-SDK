@@ -48,6 +48,13 @@ module.exports = {
       },
     },
     {
+      // The `Retry-After` jitter only spreads retries out, so `Math.random` is enough.
+      files: ['packages/core/src/network/helpers/throttle.ts'],
+      rules: {
+        'sonarjs/pseudo-random': 'off',
+      },
+    },
+    {
       // These tests exist to execute our own versioned inline stub
       // text (and the freshly built IIFE bundle) - controlled dynamic
       // execution of first-party artifacts IS the subject under test.

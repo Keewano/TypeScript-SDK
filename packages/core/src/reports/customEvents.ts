@@ -58,6 +58,12 @@ function emitByType(
       dispatcher.addEventUint16x2({ eventId, x: vec.x, y: vec.y });
       return;
     }
+    case CustomEventType.Int:
+      dispatcher.addEventInt32({ eventId, value: value as number });
+      return;
+    case CustomEventType.Float:
+      dispatcher.addEventFloat32({ eventId, value: value as number });
+      return;
   }
 }
 

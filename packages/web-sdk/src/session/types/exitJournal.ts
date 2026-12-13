@@ -36,16 +36,27 @@ interface JournalExitTailArgs {
 }
 
 /**
+ * One group of batches to journal under one filename suffix.
+ *
+ * suffix - The filename suffix the batches were sealed under.
+ * batches - The batches, in any order.
+ */
+interface JournalGroup {
+  suffix: string;
+  batches: readonly EncodedBatch[];
+}
+
+/**
  * Arguments of `writeJournal`.
  *
  * area - The origin's `localStorage`.
- * runtime - The session whose codec and filename suffix the entries use.
- * batches - The batches to journal, in any order.
+ * runtime - The session whose codec the entries use.
+ * groups - The batches to journal, grouped by filename suffix.
  */
 interface WriteJournalArgs {
   area: WebStorageAreaLike;
   runtime: WebSdkRuntime;
-  batches: readonly EncodedBatch[];
+  groups: readonly JournalGroup[];
 }
 
 /**
@@ -105,6 +116,7 @@ export type {
   IngestExitJournalArgs,
   JournalEntry,
   JournalExitTailArgs,
+  JournalGroup,
   PurgeExitJournalArgs,
   ReadJournalEntryArgs,
   RejoinExitJournalArgs,

@@ -66,6 +66,9 @@
  *   whose storage writes have not landed yet, which a page leaving
  *   right then journals with its tail; emptied once no persist is
  *   pending.
+ * lastSealedSuffix - The filename suffix those batches were sealed
+ *   under: a page that has since moved to another session journals
+ *   them under this one, not its own.
  * requestExitFlush - Runs the guarded exit flush now; a no-op until the
  *   exit hook is attached.
  * exitHolds - The exit sends of this page that are still held: hold key
@@ -109,9 +112,11 @@ interface WebSdkRuntime extends KeewanoRuntime {
   exitSendStarted: boolean;
   customEventsRegistered: boolean;
   lastSealed: readonly EncodedBatch[];
+  lastSealedSuffix: string;
   requestExitFlush: () => void;
   exitHolds: Map<string, number>;
   exitHoldWake: ReturnType<typeof setTimeout> | undefined;
+  identityOp: Promise<void>;
 }
 
 export type { WebSdkRuntime };

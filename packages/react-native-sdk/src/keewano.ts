@@ -10,21 +10,31 @@
  *   performs a final swap + save + abort + cleanup before resolving.
  */
 
-import type { ApplyConsentArgs, KeewanoApi } from './types/keewano';
+import type {
+  ApplyConsentArgs,
+  KeewanoApi,
+  SweepRetiredIdsAgainstDiskArgs,
+  SwitchIdentityArgs,
+} from './types/keewano';
 import type { KeewanoConfig } from './types/config';
 import type { SdkRuntime } from './types/runtime';
 
 import {
   KEEWANO_DEFAULT_BASE_URL,
   KEventDispatcher,
+  clearPreSdkMarker,
   configureSdkPlatform,
   consentGate,
+  createFreshIdentifiers,
   deleteBatch,
   getInstallId,
   hasControlChar,
+  installIdForFile,
   isByteString,
+  uuidBytesToString,
   uuidToBytes,
   listBatches,
+  loadRetiredInstallIds,
   seedNextBatchNum,
   loadOrInitConsentState,
   loadOrInitIdentifiers,
@@ -33,8 +43,10 @@ import {
   markAsTestUser,
   newUuid,
   persistAccumulatedBatch,
+  persistIdentifiers,
   purgeRevokedData,
   resolveRequireUserConsent,
+  retireInstallId,
   reportABTestGroupAssignment,
   reportAdItemsGranted,
   reportAdOffered,
@@ -49,12 +61,14 @@ import {
   reportOnboardingMilestone,
   reportSubscriptionItemsGranted,
   reportSubscriptionRevenue,
-  reportUserRegisteredBeforeSDKIntegration,
+  reportUserRegisteredBeforeSDKIntegration as reportUserRegisteredBeforeSDKIntegrationCore,
   runSendLoop,
   setConsent as setConsentCore,
-  setUserId,
+  setUserId as setUserIdCore,
+  sweepRetiredInstallIds,
 } from '@keewano/core';
 
+import { emitInitialEvents } from './initialEvents';
 import { defaultPlatformAdapter } from './platformDefaults';
 import { resetSceneCursor } from './navigation/sceneCursor';
 import { attachInitialEventsTracker, attachTrackers, detachAllTrackers } from './trackerPipeline';
@@ -91,6 +105,21 @@ const BATCHES_DIR = 'keewano';
  * reverse sequencing where shutdown awaits an in-flight init).
  */
 let activeShutdownPromise: Promise<void> | null = null;
+
+/**
+ * Resets requested and not yet complete, counted from the call itself:
+ * a `setUserId` made in the same tick as `resetState()` must already see
+ * the reset pending, and the runtime it would count on may not exist
+ * yet while init is in flight.
+ */
+let resetsPending = 0;
+
+/**
+ * Settles as the latest reset did. A call deferred behind it belongs to
+ * the identity that reset creates, so it must not apply after a reset
+ * that failed and left the old identity running.
+ */
+let lastReset: Promise<void> = Promise.resolve();
 
 /**
  * Boot the SDK. Resolves once the runtime is installed and the
@@ -232,11 +261,13 @@ async function startInit(config: KeewanoConfig): Promise<void> {
    * independent files; load in parallel so cold-start latency is
    * `max(t_id, t_consent, t_tester)` instead of sum.
    */
-  const [identifiers, consentState, testUserName] = await Promise.all([
+  const [identifiers, consentState, testUserName, retiredInstallIds] = await Promise.all([
     loadOrInitIdentifiers({ storage }),
     loadOrInitConsentState({ storage, requireUserConsent }),
     loadTestUserName({ storage }),
+    loadRetiredInstallIds({ storage }),
   ]);
+  await sweepRetiredIdsAgainstDisk({ storage, retired: retiredInstallIds });
   const dataSessionId = uuidToBytes(newUuid());
   const initialTimestamp = Math.floor(Date.now() / 1000);
   const dispatcher = new KEventDispatcher({
@@ -302,6 +333,14 @@ async function startInit(config: KeewanoConfig): Promise<void> {
     preSdkInFlight: null,
     lastSceneName: undefined,
     customEventSet,
+    retiredInstallIds,
+    /**
+     * Files are named without a suffix until the first reset, as every
+     * install before this version named them; from then on the suffix
+     * tells the files of one identity from the next one's.
+     */
+    batchFilenameSuffix:
+      retiredInstallIds.size > 0 ? installIdSuffix(identifiers.installId) : undefined,
   };
   setRuntime(runtime);
   /**
@@ -366,10 +405,16 @@ function startSendLoop(runtime: SdkRuntime): void {
     endpoint: runtime.endpoint,
     apiKey: runtime.config.apiKey,
     installId: runtime.installId,
+    /** The runtime is read per batch: a reset changes its identity under a restarted loop. */
+    installIdForBatch: (_batch, path) =>
+      installIdForFile({ path, retired: runtime.retiredInstallIds, current: runtime.installId }),
     getConsent: () => getRuntime().consentState,
     getNextBatchNum: () => allocBatchNum(getRuntime()),
     signal: runtime.sendLoopAbort.signal,
     batchesDir: BATCHES_DIR,
+    ...(runtime.batchFilenameSuffix === undefined
+      ? {}
+      : { filenameSuffix: runtime.batchFilenameSuffix }),
     ...(runtime.customEventSet === undefined ? {} : { customEventSet: runtime.customEventSet }),
     ...(runtime.config.getExtraHeaders === undefined
       ? {}
@@ -543,6 +588,9 @@ async function flushOrDropOnShutdown(runtime: SdkRuntime): Promise<void> {
     dispatcher: runtime.dispatcher,
     dir: BATCHES_DIR,
     allocBatchNum: () => allocBatchNum(runtime),
+    ...(runtime.batchFilenameSuffix === undefined
+      ? {}
+      : { filenameSuffix: runtime.batchFilenameSuffix }),
   });
 }
 
@@ -677,12 +725,231 @@ async function applyConsent({ runtime, granted }: ApplyConsentArgs): Promise<voi
  * {@link KeewanoApi}; the method surface is described in that
  * interface's header documentation.
  */
+/**
+ * The first 16 hex characters of the install id, the filename suffix
+ * of the batches sealed under it. Derived rather than drawn, so a
+ * relaunch names its files like the launch before it did.
+ */
+function installIdSuffix(installId: Uint8Array): string {
+  return uuidBytesToString(installId).replaceAll('-', '').slice(0, 16);
+}
+
+/**
+ * Drop the retired-ids entries whose files have all shipped. A listing
+ * that fails sweeps nothing: an entry dropped while its files are still
+ * there would ship them under the wrong install id.
+ */
+async function sweepRetiredIdsAgainstDisk({
+  storage,
+  retired,
+}: SweepRetiredIdsAgainstDiskArgs): Promise<void> {
+  let files;
+  try {
+    files = await listBatches({ storage, dir: BATCHES_DIR });
+  } catch {
+    return;
+  }
+  await sweepRetiredInstallIds({
+    storage,
+    retired,
+    present: files.map((file) => file.filenameSuffix ?? ''),
+  });
+}
+
+/**
+ * The suffixes the retiring identity's files carry: the one it writes
+ * now, plus every suffix on disk the record does not know yet. The
+ * files of one identity do not all carry one suffix, because a launch
+ * that finds the record empty writes none while an earlier launch of
+ * the same identity wrote the install id's; files the record knows
+ * belong to earlier identities and are left to them. A listing that
+ * fails fails the reset before anything is written: a file it could not
+ * see may be this identity's under another suffix.
+ */
+async function suffixesToRetire(runtime: SdkRuntime): Promise<string[]> {
+  const suffixes = new Set([runtime.batchFilenameSuffix ?? '']);
+  const files = await listBatches({ storage: runtime.storage, dir: BATCHES_DIR });
+  for (const file of files) suffixes.add(file.filenameSuffix ?? '');
+  return [...suffixes];
+}
+
+/**
+ * Continue as a new install with no user, for an app whose user logged
+ * out: the next user must not join the old install id. What the old
+ * identity collected is sealed and persisted under it first, and its
+ * files on disk are tied to it, so they still ship under the old install
+ * and user ids. Then a fresh pair is persisted, a new data session
+ * starts with the launch events, and the loop restarts under the new
+ * identity. The pre-SDK registration marker, the onboarding milestone
+ * counters and the scene cursor go with the old install; the consent
+ * record and the QA test-user marker stay.
+ *
+ * Resolves once the new identity is on disk and running. Waits for an
+ * in-flight init, is serialized with consent changes and shutdown, and
+ * rejects before init or during shutdown. A `setUserId` or a pre-SDK
+ * registration made while it is in progress waits for it and applies
+ * to the new identity.
+ */
+async function resetState(): Promise<void> {
+  resetsPending += 1;
+  const reset = queueReset().finally(() => {
+    resetsPending -= 1;
+  });
+  lastReset = reset;
+  /** Handled here as well, so a host that drops the returned promise sees no unhandled rejection. */
+  reset.catch(() => undefined);
+  return reset;
+}
+
+async function queueReset(): Promise<void> {
+  const pending = getInitPromise();
+  if (pending !== null) await pending;
+  const runtime = getRuntime();
+  if (runtime.shuttingDown) throw new Error('Keewano.resetState: shutdown in progress');
+  const op = runtime.consentOpChain.catch(() => undefined).then(() => applyReset(runtime));
+  runtime.consentOpChain = op;
+  return op;
+}
+
+/**
+ * The loop is stopped before anything changes hands, so no send in
+ * flight can pair the old files with the new install id. The files on
+ * disk are tied to the old identity and the fresh pair is written while
+ * reports keep landing in the old in-batch; then that batch is sealed
+ * and the identity switched in one synchronous step, so every report
+ * made before the switch ships under the old identity and the new
+ * session cannot open with anything but APP_LAUNCH. Nothing that can
+ * fail sits between the fresh pair reaching the disk and the switch.
+ * The loop comes back whatever happened in between: a reset that failed
+ * half-way leaves the old identity running rather than an SDK that
+ * never ships again.
+ */
+async function applyReset(runtime: SdkRuntime): Promise<void> {
+  runtime.sendLoopAbort.abort();
+  if (runtime.sendLoopPromise !== null) {
+    await runtime.sendLoopPromise;
+  }
+  runtime.dispatcher.cancelPendingWait();
+  if (runtime.preSdkInFlight !== null) {
+    try {
+      await runtime.preSdkInFlight;
+    } catch {
+      /** Its own caller saw the failure; the marker is cleared below either way. */
+    }
+  }
+  try {
+    await retireInstallId({
+      storage: runtime.storage,
+      retired: runtime.retiredInstallIds,
+      installId: runtime.installId,
+      suffixes: await suffixesToRetire(runtime),
+    });
+    await clearPreSdkMarker({ storage: runtime.storage });
+    const fresh = createFreshIdentifiers();
+    await persistIdentifiers({ storage: runtime.storage, identifiers: fresh });
+    await sealAndSwitch({ runtime, identifiers: fresh });
+  } finally {
+    restartSendLoop(runtime);
+  }
+}
+
+/**
+ * Seal what the old identity collected and switch inside the seal: the
+ * persist swaps the in-batch out and runs the switch before its write,
+ * so the sealed batch goes to disk under the old identity's suffix and
+ * numbering while the in-batch already runs under the new one. A
+ * refused consent has nothing to seal: the buffers are purged and the
+ * switch runs at once.
+ */
+async function sealAndSwitch({ runtime, identifiers }: SwitchIdentityArgs): Promise<void> {
+  if (consentGate(runtime.consentState) === 'delete') {
+    await purgeRevokedData({
+      dispatcher: runtime.dispatcher,
+      deleteQueued: () => deleteQueuedBatches(runtime),
+    });
+    switchIdentity({ runtime, identifiers });
+    return;
+  }
+  let next = runtime.nextBatchNum;
+  const suffix = runtime.batchFilenameSuffix;
+  await persistAccumulatedBatch({
+    storage: runtime.storage,
+    dispatcher: runtime.dispatcher,
+    dir: BATCHES_DIR,
+    allocBatchNum: () => {
+      const n = next;
+      next += 1;
+      return n;
+    },
+    ...(suffix === undefined ? {} : { filenameSuffix: suffix }),
+    afterSwap: () => switchIdentity({ runtime, identifiers }),
+  });
+}
+
+/** The in-memory switch, in one synchronous step: no report can land between its lines. */
+function switchIdentity({ runtime, identifiers }: SwitchIdentityArgs): void {
+  const dataSessionId = uuidToBytes(newUuid());
+  runtime.dispatcher.resetIdentity({ installId: identifiers.installId, dataSessionId });
+  runtime.installId = identifiers.installId;
+  runtime.userId = identifiers.userId;
+  runtime.dataSessionId = dataSessionId;
+  runtime.batchFilenameSuffix = installIdSuffix(identifiers.installId);
+  runtime.nextBatchNum = 0;
+  runtime.onboardingCounters.clear();
+  resetSceneCursor();
+  runtime.dispatcher.setFrameTimestamp(Math.floor(Date.now() / 1000));
+  emitInitialEvents({ dispatcher: runtime.dispatcher, platform: runtime.platform });
+}
+
+/**
+ * Bring the loop back after a reset, unless a refused consent stopped
+ * it: that stop is the refusal's, and only a later grant undoes it.
+ */
+function restartSendLoop(runtime: SdkRuntime): void {
+  if (consentGate(runtime.consentState) === 'delete') {
+    runtime.sendLoopPromise = null;
+    return;
+  }
+  runtime.sendLoopAbort = new AbortController();
+  startSendLoop(runtime);
+}
+
+/**
+ * A user id handed in while a reset is pending belongs to the identity
+ * the reset creates, so the call waits for it; applied at once, it
+ * would stamp the old user's last events with the next user and be
+ * discarded by the reset. A validation failure on that path is logged
+ * rather than thrown, since the caller's frame is gone.
+ */
+function setUserId(userId: string | bigint): void {
+  if (resetsPending === 0) {
+    setUserIdCore(userId);
+    return;
+  }
+  lastReset
+    .then(() => {
+      setUserIdCore(userId);
+    })
+    .catch((err: unknown) => {
+      console.error('Keewano.setUserId: not applied after the reset.', err);
+    });
+}
+
+/** Same rule as `setUserId`: a registration date reported during a reset is the next user's. */
+function reportUserRegisteredBeforeSDKIntegration(date: Date): Promise<void> {
+  if (resetsPending === 0) {
+    return reportUserRegisteredBeforeSDKIntegrationCore(date);
+  }
+  return lastReset.then(() => reportUserRegisteredBeforeSDKIntegrationCore(date));
+}
+
 const Keewano: KeewanoApi = {
   init,
   shutdown,
   isReady,
   getInstallId,
   setUserId,
+  resetState,
   setUserConsent,
   markAsTestUser,
   reportUserRegisteredBeforeSDKIntegration,

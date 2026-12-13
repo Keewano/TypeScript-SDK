@@ -10,9 +10,11 @@
  * came, over a queue that could not have shipped. What it carries
  * alongside - how many files the pass left - could not be used either:
  * the guard behind that number watches the loop's own dispatcher, while
- * the relay seals every user batch with a fresh one, so the count can
- * read zero over a non-empty directory. Hence a bare tick, and the depth
- * read from disk.
+ * the relay seals every entity batch with a fresh one, so the count can
+ * read zero over a non-empty directory. Hence a tick, and the depth read
+ * from disk. The tick does carry how long a throttle still holds uploads:
+ * a pass that shipped nothing under a throttle is a loop waiting on the
+ * server, which the drain may outwait, not one that cannot ship.
  *
  * Per runtime rather than global: two runtimes never coexist today, and
  * a module-level waiter would silently pair the wrong loop with the
@@ -22,29 +24,33 @@
 import type { NodeRuntime } from '../../types/runtime';
 
 /** Resolvers waiting for the next pass boundary, by runtime. */
-const waiters = new WeakMap<NodeRuntime, Set<() => void>>();
+const waiters = new WeakMap<NodeRuntime, Set<(throttledForMs: number) => void>>();
 
-/** Wake everyone waiting on `runtime`; called from the loop's pass hook. */
-function notifyPass(runtime: NodeRuntime): void {
+/**
+ * Wake everyone waiting on `runtime` with how long a throttle still
+ * holds uploads (`0` when none); called from the loop's pass hook.
+ */
+function notifyPass(runtime: NodeRuntime, throttledForMs: number): void {
   const pending = waiters.get(runtime);
   if (pending === undefined) return;
   waiters.delete(runtime);
-  for (const resolve of pending) resolve();
+  for (const resolve of pending) resolve(throttledForMs);
 }
 
 /**
- * Resolve at the next pass boundary.
+ * Resolve at the next pass boundary, with how long a throttle still
+ * holds uploads after it.
  *
  * @returns A promise and the `cancel` that unregisters it. The caller
  *   races this against a deadline and must cancel the loser, or a
  *   resolver outlives the drain that created it.
  */
-function waitForPass(runtime: NodeRuntime): { passed: Promise<void>; cancel: () => void } {
-  let resolve = (): void => {};
-  const passed = new Promise<void>((settle) => {
+function waitForPass(runtime: NodeRuntime): { passed: Promise<number>; cancel: () => void } {
+  let resolve = (_throttledForMs: number): void => {};
+  const passed = new Promise<number>((settle) => {
     resolve = settle;
   });
-  const pending = waiters.get(runtime) ?? new Set<() => void>();
+  const pending = waiters.get(runtime) ?? new Set<(throttledForMs: number) => void>();
   pending.add(resolve);
   waiters.set(runtime, pending);
   return {

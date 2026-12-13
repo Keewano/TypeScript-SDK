@@ -25,16 +25,19 @@ import type {
   ReportItemsResetArgs,
   ReportSubscriptionItemsGrantedArgs,
   ReportSubscriptionRevenueArgs,
+  UserIdentifiers,
 } from '@keewano/core';
 
 import type { WebKeewanoConfig } from './config';
 import type { WebSdkRuntime } from './runtime';
+import type { SessionIdentity } from '../session';
 
 interface WebKeewanoApi {
   init(config: WebKeewanoConfig): Promise<void>;
   shutdown(): Promise<void>;
   isReady(): boolean;
   setUserId(userId: string | bigint): void;
+  resetState(): Promise<void>;
   setUserConsent(granted: boolean): Promise<void>;
   markAsTestUser(name: string): void;
   reportButtonClick(name: string): void;
@@ -85,4 +88,78 @@ interface SendBatchesAtExitArgs {
   saved: () => Promise<unknown>;
 }
 
-export type { SendBatchesAtExitArgs, WarnIfConsentUnmovedArgs, WebKeewanoApi };
+/**
+ * Args bag for the facade's `switchIdentity`.
+ *
+ * runtime - The page's runtime, moved over in place.
+ * identifiers - The pair the page continues under.
+ * persist - Whether this page writes the pair to the shared record; a
+ *   page following another page's reset finds it written already.
+ */
+interface SwitchIdentityArgs {
+  runtime: WebSdkRuntime;
+  identifiers: UserIdentifiers;
+  persist: boolean;
+}
+
+/**
+ * Args bag for the facade's `sealUnderOldIdentity`.
+ *
+ * runtime - The page's runtime, still under the old identity.
+ * afterSwap - The synchronous switch, run inside the persist's swap.
+ */
+interface SealUnderOldIdentityArgs {
+  runtime: WebSdkRuntime;
+  afterSwap: () => void;
+}
+
+/**
+ * Args bag for the facade's `moveToIdentity`.
+ *
+ * runtime - The page's runtime, moved over in place.
+ * identifiers - The pair the page continues under.
+ * retiring - The install id the page leaves.
+ * identity - The new session, already recorded under the new install id.
+ */
+interface MoveToIdentityArgs {
+  runtime: WebSdkRuntime;
+  identifiers: UserIdentifiers;
+  retiring: Uint8Array;
+  identity: SessionIdentity;
+}
+
+/**
+ * Args bag for the facade's `tieSuffixes`.
+ *
+ * runtime - The page's runtime, for the record and the origin's lock.
+ * installId - The install id the sessions belong to.
+ * suffixes - The session suffixes to tie to it; ones already recorded
+ *   keep their earlier identity.
+ */
+interface TieSuffixesArgs {
+  runtime: WebSdkRuntime;
+  installId: Uint8Array;
+  suffixes: readonly string[];
+}
+
+/**
+ * Args bag for the facade's `followRecord` and `settleRecord`.
+ *
+ * runtime - The page's runtime.
+ * identifiers - The pair another page recorded.
+ */
+interface FollowRecordArgs {
+  runtime: WebSdkRuntime;
+  identifiers: UserIdentifiers;
+}
+
+export type {
+  FollowRecordArgs,
+  MoveToIdentityArgs,
+  SealUnderOldIdentityArgs,
+  SwitchIdentityArgs,
+  TieSuffixesArgs,
+  SendBatchesAtExitArgs,
+  WarnIfConsentUnmovedArgs,
+  WebKeewanoApi,
+};

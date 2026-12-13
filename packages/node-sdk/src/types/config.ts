@@ -2,10 +2,10 @@
  * Configuration accepted by `Keewano.init` on Node.
  *
  * The Node SDK runs in relay mode: a single server process reports
- * telemetry on behalf of many end users. It keeps no self-telemetry of
+ * telemetry on behalf of many entities. It keeps no self-telemetry of
  * its own (no environment burst, no crash observer, no consent gate), so
- * the config is deliberately small - everything user-facing is supplied
- * per call through `Keewano.reportUserBatch`.
+ * the config is deliberately small - everything entity-facing is supplied
+ * per call through `Keewano.reportEntityBatch`.
  *
  * apiKey - project-scoped secret sent as `K-Token`. Required.
  * endpoint - override the default ingress URL (staging / self-host).
@@ -18,8 +18,8 @@
  *   when `storage` is supplied. Required otherwise, except with
  *   `persistent: false`, and deliberately without a default: a queue
  *   directory holds batches addressed to one project, and a batch
- *   carries its own user and payload, so a process that finds a
- *   neighbour's file ships that neighbour's end users into its own
+ *   carries its own entity and payload, so a process that finds a
+ *   neighbour's file ships that neighbour's entities into its own
  *   project. A host-wide default made that the out-of-the-box
  *   configuration. Point it at a persistent location of this service's
  *   own, the same one across restarts. The processes and replicas of one
@@ -29,17 +29,20 @@
  *   still queued, in whole milliseconds. Defaults to 3000. `0` skips
  *   the drain and tears down immediately, leaving the queue for the
  *   next launch.
- * maxUsers - how many end users may hold an event queue at once.
- *   Defaults to 10000. When a new user arrives at the limit, the least
- *   recently active user's queue is sealed and shipped to make room.
- * userIdleMs - how long an end user may be silent before the queue is
- *   sealed, shipped and the user forgotten, in whole milliseconds.
- *   Defaults to 30000. The next event of that user opens a new data
+ * maxEntities - how many entities may hold an event queue at once.
+ *   Defaults to 10000. When a new entity arrives at the limit, the least
+ *   recently active entity's queue is sealed and shipped to make room.
+ * entityIdleMs - how long an entity may be silent before the queue is
+ *   sealed, shipped and the entity forgotten, in whole milliseconds.
+ *   Defaults to 30000. The next event of that entity opens a new data
  *   session numbered from 0.
- * flushIntervalMs - how long an event may wait in a user's queue while
- *   the user stays active, in whole milliseconds. Defaults to 30000.
+ * maxUsers, userIdleMs - the deprecated names of `maxEntities` and
+ *   `entityIdleMs`, still honoured; when both names are set the new one
+ *   wins.
+ * flushIntervalMs - how long an event may wait in an entity's queue while
+ *   the entity stays active, in whole milliseconds. Defaults to 30000.
  *   When the oldest queued event reaches this age the queue is sealed
- *   and shipped, so a busy user's events are not held until the 50 KB
+ *   and shipped, so a busy entity's events are not held until the 50 KB
  *   cut.
  * persistent - whether what the SDK writes outlives the process.
  *   Defaults to `true`. `false` is for a host whose disk does not (a
@@ -48,8 +51,8 @@
  *   shipped when the process dies is gone - so call `shutdown()` on the
  *   termination signal, which flushes everything still held.
  * installId - override the process install id (a 36-char hyphenated
- *   UUID), sent for a batch that belongs to no end user; a user batch
- *   ships the user's id. Defaults to the project id from the API key.
+ *   UUID), sent for a batch that belongs to no entity; an entity batch
+ *   ships the entity's id. Defaults to the project id from the API key.
  * customEventSet - schema for the host's custom events, produced by
  *   `@keewano/codegen`. When present the send loop registers it once per
  *   session before any batch ships.
@@ -64,7 +67,11 @@ interface NodeKeewanoConfigBase {
   installId?: string;
   customEventSet?: CustomEventSet;
   shutdownGraceMs?: number;
+  maxEntities?: number;
+  entityIdleMs?: number;
+  /** @deprecated Renamed to `maxEntities`. */
   maxUsers?: number;
+  /** @deprecated Renamed to `entityIdleMs`. */
   userIdleMs?: number;
   flushIntervalMs?: number;
 }

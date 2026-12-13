@@ -40,6 +40,7 @@ import { isAbortError } from './helpers/isAbortError';
 import { joinEndpoint } from './helpers/joinEndpoint';
 import { mergeExtraHeaders } from './helpers/mergeExtraHeaders';
 import { releaseResponseBody } from './helpers/releaseResponseBody';
+import { reportThrottle } from './helpers/throttle';
 import { resolveTransportFetch } from './transportFetch';
 
 /**
@@ -74,7 +75,7 @@ class RestCustomEventsRegistrar implements CustomEventsRegistrar {
   readonly codecId = JSON_CODEC_ID;
 
   async getStatus(args: GetCustomEventMapStatusArgs): Promise<CustomEventMapStatus> {
-    const { baseUrl, apiKey, version, signal, extraHeaders } = args;
+    const { baseUrl, apiKey, version, signal, extraHeaders, onThrottled } = args;
     assertHeaderValue({
       value: apiKey,
       fnName: 'restRegistrar.getStatus',
@@ -107,6 +108,7 @@ class RestCustomEventsRegistrar implements CustomEventsRegistrar {
       return 'error';
     }
     const result = mapStatus(response.status);
+    reportThrottle(response, onThrottled);
     try {
       await releaseResponseBody(response);
     } catch {
@@ -116,7 +118,7 @@ class RestCustomEventsRegistrar implements CustomEventsRegistrar {
   }
 
   async register(args: RegisterCustomEventMapArgs): Promise<boolean> {
-    const { baseUrl, apiKey, ceSet, signal, extraHeaders } = args;
+    const { baseUrl, apiKey, ceSet, signal, extraHeaders, onThrottled } = args;
     assertHeaderValue({
       value: apiKey,
       fnName: 'restRegistrar.register',
@@ -181,6 +183,7 @@ class RestCustomEventsRegistrar implements CustomEventsRegistrar {
     try {
       const response = await resolveTransportFetch().call(globalThis, url, init);
       const ok = response.ok;
+      reportThrottle(response, onThrottled);
       try {
         await releaseResponseBody(response);
       } catch {

@@ -2,8 +2,8 @@
  * Node.js `StorageAdapter` backed by `node:fs/promises`. Every value the
  * SDK persists is a file under the sandbox root named by `dataDir`.
  * There is no default, deliberately: a queue directory is addressed to
- * one project, a batch inside it carries its own user and payload, and
- * a process reading a neighbour's file ships that neighbour's end users
+ * one project, a batch inside it carries its own entity and payload, and
+ * a process reading a neighbour's file ships that neighbour's entities
  * into its own project.
  *
  * Writes are atomic with no backup/swap dance: `node:fs/promises.rename`

@@ -144,6 +144,17 @@ interface AddEventStringItemsExchangeArgs {
   to: readonly WireItem[];
 }
 
+/**
+ * Args bag for `KEventDispatcher.resetIdentity`.
+ *
+ * installId - The 16-byte install UUID the batches carry from now on.
+ * dataSessionId - The 16-byte session UUID they carry from now on.
+ */
+interface ResetIdentityArgs {
+  installId: Uint8Array;
+  dataSessionId: Uint8Array;
+}
+
 export type {
   AddEventBoolArgs,
   AddEventDateTimeArgs,
@@ -154,5 +165,6 @@ export type {
   AddEventStringItemsExchangeArgs,
   AddEventUint16x2Args,
   KEventDispatcherArgs,
+  ResetIdentityArgs,
   WaitForSignalArgs,
 };

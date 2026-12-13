@@ -66,6 +66,9 @@ interface SendBatchInput {
  *   request (for example an auth header to clear a proxy in front of
  *   a staging endpoint). Reserved K-* / Content-* headers always win
  *   a name collision; each name and value is validated as header-safe.
+ * onThrottled - Optional; called on a 429 or 503 (before `sendBatch`
+ *   resolves `false`) with the `Retry-After` wait in ms, or `null`
+ *   when the response carried no usable one.
  */
 interface SendBatchArgs {
   baseUrl: string;
@@ -75,6 +78,7 @@ interface SendBatchArgs {
   signal?: AbortSignal;
   extraHeaders?: Record<string, string>;
   onFailure?: (reason: string) => void;
+  onThrottled?: (throttleWaitMs: number | null) => void;
 }
 
 export type { SendBatchArgs, SendBatchInput };

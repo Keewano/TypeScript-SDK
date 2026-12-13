@@ -1,6 +1,6 @@
 /**
- * Types of the per-user reporting API: every report call names the end
- * user it is about, because a server reports on behalf of many users
+ * Types of the per-entity reporting API: every report call names the
+ * entity it is about, because a server reports on behalf of many entities
  * and no call has an implicit one.
  */
 
@@ -21,90 +21,117 @@ import type {
 import type { NodeRuntime } from './runtime';
 
 /**
- * An end user's id: a 36-char hyphenated UUID string, or a numeric id
+ * An entity's id: a 36-char hyphenated UUID string, or a numeric id
  * up to 64 bits as a `bigint`, packed into the last 8 bytes of the UUID.
  */
-type UserId = string | bigint;
-
-/** A core report args bag plus the end user the report is about. */
-type WithUserId<T> = T & { userId: UserId };
+type EntityId = string | bigint;
 
 /**
- * Args of the reports whose core form takes a single string.
+ * @deprecated Renamed to {@link EntityId}; this alias is kept so code
+ * written against the user names still compiles.
+ */
+// eslint-disable-next-line sonarjs/redundant-type-aliases -- the old public name, kept on purpose
+type UserId = EntityId;
+
+/** A core report args bag plus the entity the report is about. */
+type WithEntityId<T> = T & { entityId: EntityId; userId?: undefined };
+
+/**
+ * @deprecated Renamed to {@link WithEntityId}, with `userId` renamed to
+ * `entityId`; still accepted by every report call.
+ */
+type WithUserId<T> = T & {
+  /** @deprecated Renamed to `entityId`. */
+  userId: UserId;
+  entityId?: undefined;
+};
+
+/**
+ * What a report call takes: the args plus the entity, under its name
+ * `entityId` or the deprecated `userId`. Exactly one of the two, so a
+ * call cannot name two entities and have one of them silently win.
+ */
+type WithEntity<T> = WithEntityId<T> | WithUserId<T>;
+
+/**
+ * Args of the reports whose core form takes a single string, each with
+ * the entity as `entityId` (or the deprecated `userId`).
  *
- * userId - The end user.
  * name - Onboarding milestone name.
  * campaign - Attribution campaign.
- * language - The user's in-game language.
+ * language - The entity's in-game language.
  * message - Free-form error text.
  */
-interface ReportOnboardingMilestoneArgs {
-  userId: UserId;
-  name: string;
-}
+type ReportOnboardingMilestoneArgs = WithEntity<{ name: string }>;
 
-interface ReportInstallCampaignArgs {
-  userId: UserId;
-  campaign: string;
-}
+type ReportInstallCampaignArgs = WithEntity<{ campaign: string }>;
 
-interface ReportGameLanguageArgs {
-  userId: UserId;
-  language: string;
-}
+type ReportGameLanguageArgs = WithEntity<{ language: string }>;
 
-interface LogErrorArgs {
-  userId: UserId;
-  message: string;
+type LogErrorArgs = WithEntity<{ message: string }>;
+
+/**
+ * The entity as a report call named it, before it is checked.
+ *
+ * entityId - The entity, under its name.
+ * userId - The entity, under its deprecated name.
+ */
+interface EntityRef {
+  entityId: EntityId | undefined;
+  userId: EntityId | undefined;
 }
 
 /**
- * Args bag for `withUser`.
+ * Args bag for `withEntity`.
  *
- * fnName - The public function on whose behalf the user id is checked;
+ * fnName - The public function on whose behalf the entity id is checked;
  *   names the error when it is refused.
- * userId - The end user.
- * run - Runs while the user's sink is installed as the runtime's
+ * ref - The entity as the call named it.
+ * run - Runs while the entity's sink is installed as the runtime's
  *   dispatcher; what it returns is returned.
  */
-interface WithUserArgs<T> {
+interface WithEntityArgs<T> {
   fnName: string;
-  userId: UserId;
-  run: (active: ActiveUser) => T;
+  ref: EntityRef;
+  run: (active: ActiveEntity) => T;
 }
 
 /**
- * What `withUser` hands its callback.
+ * What `withEntity` hands its callback.
  *
  * runtime - The installed runtime.
- * userIdBytes - The user id as the 16 wire bytes.
+ * entityIdBytes - The entity id as the 16 wire bytes.
  */
-interface ActiveUser {
+interface ActiveEntity {
   runtime: NodeRuntime;
-  userIdBytes: Uint8Array;
+  entityIdBytes: Uint8Array;
 }
 
 /**
- * Args bag for `resolveUserIdBytes`.
+ * Args bag for `resolveEntityIdBytes`.
  *
- * fnName - Names the error when the id is the all-zero one; a malformed
- *   id is refused by the shared parsers under their own names.
- * userId - The end user.
+ * fnName - Names the error when the id is missing, doubled or all-zero;
+ *   a malformed id is refused by the shared parsers under their own names.
+ * ref - The entity as the call named it.
  */
-interface ResolveUserIdBytesArgs {
+interface ResolveEntityIdBytesArgs {
   fnName: string;
-  userId: UserId;
+  ref: EntityRef;
 }
 
 export type {
-  ActiveUser,
+  ActiveEntity,
+  EntityRef,
   LogErrorArgs,
   ReportGameLanguageArgs,
   ReportInstallCampaignArgs,
   ReportOnboardingMilestoneArgs,
-  ResolveUserIdBytesArgs,
+  ResolveEntityIdBytesArgs,
+  EntityId,
   UserId,
-  WithUserArgs,
+  WithEntity,
+  WithEntityArgs,
+  WithEntityId,
   WithUserId,
 };
 export type {

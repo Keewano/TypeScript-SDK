@@ -30,6 +30,9 @@ type CustomEventMapStatus = 'known' | 'needs-registration' | 'error';
  * extraHeaders - Optional caller-supplied headers merged into the
  *   request. Reserved headers win a collision; each is header-safe
  *   validated.
+ * onThrottled - Optional; called on a 429 or 503 (before the probe
+ *   resolves `'error'`) with the `Retry-After` wait in ms, or `null`
+ *   when the response carried no usable one.
  */
 interface GetCustomEventMapStatusArgs {
   baseUrl: string;
@@ -37,6 +40,7 @@ interface GetCustomEventMapStatusArgs {
   version: number;
   signal?: AbortSignal;
   extraHeaders?: Record<string, string>;
+  onThrottled?: (throttleWaitMs: number | null) => void;
 }
 
 /**
@@ -52,6 +56,9 @@ interface GetCustomEventMapStatusArgs {
  * extraHeaders - Optional caller-supplied headers merged into the
  *   request. Reserved headers win a collision; each is header-safe
  *   validated.
+ * onThrottled - Optional; called on a 429 or 503 (before the
+ *   registration resolves `false`) with the `Retry-After` wait in ms,
+ *   or `null` when the response carried no usable one.
  */
 interface RegisterCustomEventMapArgs {
   baseUrl: string;
@@ -59,6 +66,7 @@ interface RegisterCustomEventMapArgs {
   ceSet: CustomEventSet;
   signal?: AbortSignal;
   extraHeaders?: Record<string, string>;
+  onThrottled?: (throttleWaitMs: number | null) => void;
 }
 
 export type { CustomEventMapStatus, GetCustomEventMapStatusArgs, RegisterCustomEventMapArgs };

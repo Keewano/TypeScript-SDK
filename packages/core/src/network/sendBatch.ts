@@ -38,6 +38,7 @@ import { joinEndpoint } from './helpers/joinEndpoint';
 import { mergeExtraHeaders } from './helpers/mergeExtraHeaders';
 import { releaseResponseBody } from './helpers/releaseResponseBody';
 import { resolveSdkTag } from './helpers/sdkTag';
+import { computeThrottleWaitMs, THROTTLE_STATUS } from './helpers/throttle';
 import { resolveTransportFetch } from './transportFetch';
 
 /** Byte length of a single mixed-endian UUID buffer. */
@@ -208,7 +209,7 @@ function buildSendBatchHeaders({
  *   not retry a batch the caller asked to stop or timed out.
  */
 async function sendBatch(args: SendBatchArgs): Promise<boolean> {
-  const { baseUrl, apiKey, batch, testUser, signal, extraHeaders, onFailure } = args;
+  const { baseUrl, apiKey, batch, testUser, signal, extraHeaders, onFailure, onThrottled } = args;
   assertHeaderValue({ value: apiKey, fnName: 'sendBatch', field: 'apiKey', allowEmpty: false });
   if (testUser != null) {
     assertHeaderValue({
@@ -258,6 +259,9 @@ async function sendBatch(args: SendBatchArgs): Promise<boolean> {
      */
     const ok = response.ok;
     if (!ok) onFailure?.(`HTTP ${String(response.status)} from ${url}`);
+    if (THROTTLE_STATUS.has(response.status)) {
+      onThrottled?.(computeThrottleWaitMs(response.headers.get('Retry-After')));
+    }
     try {
       await releaseResponseBody(response);
     } catch {

@@ -13,10 +13,20 @@ import type { WebSdkRuntime } from '../../types/runtime';
  * onBatchesSealed - Optional synchronous observer of the batches this
  *   persist sealed, invoked once before the first storage write and
  *   after the queue bookkeeping has been updated.
+ * allocBatchNum - Numbering for the sealed batches when it is not the
+ *   session's own: an identity switch writes the old identity's last
+ *   batch after the session has moved on.
+ * filenameSuffix - The suffix those batches are written under, for the
+ *   same case; the session's own otherwise.
+ * afterSwap - Optional synchronous hook the persist runs right after
+ *   its swap, before the write; see core's `persistAccumulatedBatch`.
  */
 interface PersistQueuedBatchesArgs {
   runtime: WebSdkRuntime;
   onBatchesSealed?: (batches: readonly EncodedBatch[]) => void;
+  allocBatchNum?: () => number;
+  filenameSuffix?: string;
+  afterSwap?: () => void;
 }
 
 /**

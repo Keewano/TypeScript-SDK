@@ -1,6 +1,6 @@
 {
   "name": "@keewano/react-native-expo-sdk",
-  "version": "1.3.0-207",
+  "version": "1.4.0",
   "description": "Expo SDK for Keewano AI Analyst (Expo-specific adapters and integrations).",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -26,8 +26,8 @@
     "postpack": "node ../../scripts/syncSiblingRanges.cjs --restore"
   },
   "dependencies": {
-    "@keewano/core": "^1.3.0-207",
-    "@keewano/react-native-sdk": "^1.3.0-207"
+    "@keewano/core": "^1.4.0",
+    "@keewano/react-native-sdk": "^1.4.0"
   },
   "peerDependencies": {
     "expo": ">=52.0.0",

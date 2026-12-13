@@ -247,6 +247,29 @@ interface UnderClaimLockArgs<T> {
 }
 
 /**
+ * Args bag for `underRetiredLock`.
+ *
+ * env - The page's session environment, for the origin's lock manager.
+ * run - The read-modify-write of the retired-ids record; it reads the
+ *   record itself once the lock is held.
+ */
+interface UnderRetiredLockArgs<T> {
+  env: SessionEnv;
+  run: () => Promise<T>;
+}
+
+/**
+ * Arguments of `forkPageSession`.
+ *
+ * runtime - The page's runtime, moved to the new session in place.
+ * identity - The new session; a fresh one when omitted.
+ */
+interface ForkPageSessionArgs {
+  runtime: WebSdkRuntime;
+  identity?: SessionIdentity;
+}
+
+/**
  * Arguments of `claimSession`.
  *
  * env - The probed page surfaces.
@@ -335,6 +358,7 @@ export type {
   AttachPageSessionArgs,
   AttachSessionReturnArgs,
   ClaimSessionArgs,
+  ForkPageSessionArgs,
   OwnerRecord,
   PageSession,
   PageTransitionEventLike,
@@ -352,6 +376,7 @@ export type {
   StorageKeyArgs,
   StorageWriteArgs,
   UnderClaimLockArgs,
+  UnderRetiredLockArgs,
   WebStorageAreaLike,
   WriteSessionLinkArgs,
   WriteSessionRecordArgs,

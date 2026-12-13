@@ -6,9 +6,14 @@
  * Lifecycle (`init`, `shutdown`, `isReady`) - boot the SDK and wind
  *   it down. `init` is fire-and-forget but returns a Promise so
  *   tests can await the post-init state.
- * Identity (`getInstallId`, `setUserId`, `setUserConsent`,
+ * Identity (`getInstallId`, `setUserId`, `resetState`, `setUserConsent`,
  *   `markAsTestUser`, `reportUserRegisteredBeforeSDKIntegration`) -
- *   identity + consent + QA-tester surface.
+ *   identity + consent + QA-tester surface. `resetState` forgets the
+ *   install id and the user id for a logout and continues as a new
+ *   install: what was reported before it still ships under the old ids,
+ *   the new session opens with the launch events, and a `setUserId` or
+ *   pre-SDK registration made while it is in progress applies to the
+ *   new identity once it completes.
  * UI tracking (`reportButtonClick`, `reportWindowOpen`,
  *   `reportWindowClose`, `reportOnboardingMilestone`,
  *   `reportABTestGroupAssignment`) - manual hooks for screens and
@@ -37,6 +42,9 @@ import type {
   ReportItemsResetArgs,
   ReportSubscriptionItemsGrantedArgs,
   ReportSubscriptionRevenueArgs,
+  RetiredInstallIds,
+  StorageAdapter,
+  UserIdentifiers,
 } from '@keewano/core';
 
 import type { KeewanoConfig } from './config';
@@ -48,6 +56,7 @@ interface KeewanoApi {
   isReady(): boolean;
   getInstallId(): Promise<string>;
   setUserId(userId: string | bigint): void;
+  resetState(): Promise<void>;
   setUserConsent(granted: boolean): Promise<void>;
   markAsTestUser(name: string): void;
   reportUserRegisteredBeforeSDKIntegration(date: Date): Promise<void>;
@@ -84,4 +93,26 @@ interface ApplyConsentArgs {
   granted: boolean;
 }
 
-export type { ApplyConsentArgs, KeewanoApi };
+/**
+ * Args bag for the facade's `sweepRetiredIdsAgainstDisk`.
+ *
+ * storage - Adapter holding the batch directory and the identity files.
+ * retired - The retired-ids record as loaded; entries without files go.
+ */
+interface SweepRetiredIdsAgainstDiskArgs {
+  storage: StorageAdapter;
+  retired: RetiredInstallIds;
+}
+
+/**
+ * Args bag for the facade's `sealAndSwitch` and `switchIdentity`.
+ *
+ * runtime - The runtime, moved over in place.
+ * identifiers - The pair it continues under.
+ */
+interface SwitchIdentityArgs {
+  runtime: SdkRuntime;
+  identifiers: UserIdentifiers;
+}
+
+export type { ApplyConsentArgs, KeewanoApi, SweepRetiredIdsAgainstDiskArgs, SwitchIdentityArgs };

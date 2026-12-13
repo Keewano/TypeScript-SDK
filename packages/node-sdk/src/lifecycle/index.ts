@@ -5,7 +5,7 @@
  */
 
 export { init } from './init';
-export { reportUserBatch } from './relay';
+export { reportEntityBatch, reportUserBatch } from './relay';
 export {
   logError,
   reportABTestGroupAssignment,

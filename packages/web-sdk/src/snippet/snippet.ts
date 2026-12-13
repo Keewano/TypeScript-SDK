@@ -40,7 +40,7 @@ import type { BuildSnippetHtmlArgs } from './types/snippet';
  * bundle adopts (`q`, or anything else it reaches for) ever changes.
  */
 const SNIPPET_STUB_SOURCE =
-  'window.keewano=window.keewano||function(){var k={q:[],v:1},m="init shutdown isReady setUserId setUserConsent markAsTestUser reportButtonClick reportWindowOpen reportWindowClose reportOnboardingMilestone reportABTestGroupAssignment reportInAppPurchase reportInAppPurchaseItemsGranted reportAdOffered reportAdRevenue reportAdItemsGranted reportSubscriptionRevenue reportSubscriptionItemsGranted reportItemsExchange reportItemsReset reportInstallCampaign reportGameLanguage reportCustomEvent logError".split(" ");for(var i=0;i<m.length;i++)(function(n){k[n]=function(){k.q.push([n].concat([].slice.call(arguments)))}})(m[i]);return k}();';
+  'window.keewano=window.keewano||function(){var k={q:[],v:1},m="init shutdown isReady setUserId resetState setUserConsent markAsTestUser reportButtonClick reportWindowOpen reportWindowClose reportOnboardingMilestone reportABTestGroupAssignment reportInAppPurchase reportInAppPurchaseItemsGranted reportAdOffered reportAdRevenue reportAdItemsGranted reportSubscriptionRevenue reportSubscriptionItemsGranted reportItemsExchange reportItemsReset reportInstallCampaign reportGameLanguage reportCustomEvent logError".split(" ");for(var i=0;i<m.length;i++)(function(n){k[n]=function(){k.q.push([n].concat([].slice.call(arguments)))}})(m[i]);return k}();';
 
 /**
  * Escape a value for use inside a double-quoted HTML attribute. `&`

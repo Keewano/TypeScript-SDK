@@ -4,7 +4,8 @@
  * A `Transport` ships one `EncodedBatch` and classifies the outcome
  * into a typed result the send loop acts on without knowing the
  * protocol: `ok` deletes the persisted batch, `retryable` leaves it
- * for the next pass, `fatal` drops it (the server permanently
+ * for the next pass, `throttled` leaves it and holds every upload for
+ * `throttleWaitMs`, `fatal` drops it (the server permanently
  * rejected the batch and a retry can never succeed).
  *
  * Two implementations are planned: the binary transport (the existing
@@ -25,10 +26,15 @@ import type { EncodedBatch } from '../../codec/types/codec';
  * to tell a batch that landed from one the server took nothing out of,
  * because sending the next batch past it reorders the queue. A
  * protocol without a receipt omits both fields.
+ *
+ * `throttled` is a 429 or 503: the server asked every client to slow
+ * down. `throttleWaitMs` is its `Retry-After` (clamped and jittered),
+ * or `null` when the response carried no usable one.
  */
 type TransportResult =
   | { kind: 'ok'; received?: number; accepted?: number }
   | { kind: 'retryable'; reason: string }
+  | { kind: 'throttled'; reason: string; throttleWaitMs: number | null }
   | { kind: 'fatal'; reason: string };
 
 /**

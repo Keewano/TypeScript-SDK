@@ -1,55 +1,56 @@
 # Keewano TypeScript SDK
 
-Behavioural analytics for Keewano AI Analyst, built on a platform-agnostic core. It ships
-the React Native, Expo, Node.js, and browser SDKs, all built on that same core.
+This is the official Keewano SDK for TypeScript and JavaScript. It enables seamless integration of KeewanoDB into your
+React Native, Expo, Node.js and browser applications. You can use the SDK while storing data in KeewanoDB: its compact data format and
+background processing let your application run smoothly under big data loads and with minimal
+hardware requirements. KeewanoDB stores the data in an AI-native format and provides your
+applications and agents with an agentic database, temporal memory and dynamic capabilities in one
+place.
+
+Learn more about querying data with [MCP](https://docs.keewano.com/analytics/mcp-for-agents),
+[SQL](https://docs.keewano.com/sql-query-studio/guide) and
+[LUA](https://docs.keewano.com/lua-scripting/guide).
+
+## Getting started
+
+Install the package for your platform:
+
+```bash
+npm install @keewano/react-native-expo-sdk                 # Expo
+npm install @keewano/react-native-sdk react-native-fs      # bare React Native
+npm install @keewano/node-sdk                              # Node.js server relay
+npm install @keewano/web-sdk                               # browser
+```
+
+Initialize once, early in your app's lifecycle, and report events:
+
+```typescript
+import { Keewano } from '@keewano/web-sdk'; // or your platform's package
+
+Keewano.init({ apiKey: 'your-project-api-key' });
+
+Keewano.reportButtonClick('Checkout');
+Keewano.reportInAppPurchase({ productName: 'storage_100gb', price: { priceUsdCents: 499 } });
+Keewano.reportOnboardingMilestone('profile_completed');
+```
+
+The same API serves games too, with game-specific names such as `reportButtonClick('Play')`
+or `reportOnboardingMilestone('TutorialComplete')`.
+
+App lifecycle, button taps, deep links and errors are tracked automatically from the moment `init`
+is called.
+
+## Install with AI
+
+We also provide an optional [Claude Code skill](skill/keewano-typescript-sdk/) to help you with the
+integration. Copy the `skill/keewano-typescript-sdk/` folder into `<your-project>/.claude/skills/`
+or `~/.claude/skills/` and restart Claude Code.
 
 ## Documentation
 
-Full documentation: [`docs/`](docs/README.md)
-
-**Start here**
-
-- [Getting Started](docs/getting-started.md) - install, init, and first events
-- [Configuration](docs/configuration.md) - every `init` option and lifecycle helpers
-- [Automatic Tracking](docs/automatic-tracking.md) - what is captured with no extra code
-- [Event Types](docs/event-types.md) - the full map of events
-
-**Browser and server**
-
-- [Browser (Web SDK)](docs/web.md) - install, initialise, and run the SDK on a website
-- [Node.js (Server Relay)](docs/nodejs.md) - report from a backend for many users
-
-**Reporting events**
-
-- [Windows and Buttons](docs/windows.md) - button clicks, windows, and popups
-- [In-App Purchases](docs/in-app-purchases.md) - purchases and granted items
-- [Ad Revenue](docs/ad-revenue.md) - ad offers, revenue, and rewarded items
-- [Subscription Revenue](docs/subscription-revenue.md) - recurring revenue and perks
-- [Item Economy](docs/item-economy.md) - exchanges and inventory resets
-- [Tutorial Tracking](docs/onboarding.md) - onboarding milestones
-- [A/B Tests](docs/ab-testing.md) - experiment group assignment
-- [Marketing Campaign](docs/install-campaign.md) - install attribution and game language
-- [Custom Events](docs/custom-events.md) - your own typed events
-- [Codegen Reference](docs/codegen.md) - the custom-events CLI
-
-**Data and operations**
-
-- [Data Privacy](docs/privacy.md) - the consent gate and what is stored locally
-- [Offline Analytics](docs/offline.md) - no-loss offline behaviour
-- [Data Format](docs/data-format.md) - the wire format
-
-**Integration**
-
-- [Example Integration](docs/example-integration.md) - a step-by-step walkthrough
-- [Integration Testing](docs/integration-testing.md) - verify it works
-- [Existing App Integration](docs/existing-app-integration.md) - add it to a shipped game
-  (React Native and Expo)
-
-**Packages and contributing**
-
-- [Packages](docs/README.md#packages) - the monorepo packages and how to install them
-- [Development](docs/development.md) - build and test the SDK locally
+For comprehensive guides, API references and further details on integrating the Keewano SDK into
+your projects, visit our [Documentation Site](https://docs.keewano.com/sdks/typescript-sdk).
 
 ## License
 
-MIT
+[MIT](LICENSE).

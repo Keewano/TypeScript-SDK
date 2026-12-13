@@ -23,6 +23,7 @@ export type {
   ExitFlushWindowLike,
 } from './types/exitFlush';
 export type { ConfirmExitSendArgs, DropHoldArgs, NoteExitSendArgs } from './types/exitHold';
+export type { AttachIdentitySyncArgs } from './types/identitySync';
 export type { RunPersistLoopArgs } from './types/persistLoop';
 export type {
   LockManagerLike,
@@ -38,6 +39,7 @@ export {
   readQueueSeed,
 } from './batchQueue';
 export { adoptRecordedConsentSync, adoptableConsent, attachConsentSync } from './consentSync';
+export { attachIdentitySync } from './identitySync';
 export { attachExitFlush } from './exitFlush';
 export { EXIT_HOLD, confirmExitSend, noteExitSend, sendLoopConsent } from './exitHold';
 export { runPersistLoop } from './persistLoop';

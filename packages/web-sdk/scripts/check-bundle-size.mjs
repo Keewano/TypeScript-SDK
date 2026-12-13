@@ -14,7 +14,7 @@ import { gzipSync } from 'node:zlib';
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 /**
- * 33KB gzip for the IIFE bundle. Raised from the original 25KB when
+ * 36KB gzip for the IIFE bundle. Raised from the original 25KB when
  * the delivery-correctness work landed: persisting in tabs that do
  * not hold the sender role, gating the exit send on schema
  * registration, and propagating a consent withdrawal that lives on
@@ -25,10 +25,16 @@ const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
  * of its own when another tab took its session, the exit journal that
  * carries a page's last events to the next page, and the hold that
  * keeps an exit-sent batch from being sent twice at once. Those cost
- * about 5KB. A CI build stamps a longer pre-release version into the
- * bundle than a local build does, about 20 B more.
+ * about 5KB. Raised again from 33KB for the identity reset: forgetting
+ * the install and user ids on a logout while the batches sealed under
+ * the old identity stay tied to it, and the other open pages of the
+ * site following the switch. That cost about 1.2KB. Raised again from
+ * 35KB for the ingress throttle: honoring `Retry-After` on a throttled
+ * custom-events registration and keeping the throttle on a monotonic
+ * clock. That cost about 200 B. A CI build stamps a longer pre-release
+ * version into the bundle than a local build does, about 50 B more.
  */
-const GZIP_BUDGET_BYTES = 33 * 1024;
+const GZIP_BUDGET_BYTES = 36 * 1024;
 
 /**
  * The IIFE (the unpkg/jsdelivr artifact) is the only browser bundle.

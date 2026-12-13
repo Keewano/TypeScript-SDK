@@ -19,7 +19,9 @@ import type {
   FileSizeArgs,
   ListFilesArgs,
   ReadFileArgs,
+  RetiredInstallIds,
   StorageAdapter,
+  UserIdentifiers,
   WriteFileArgs,
 } from '@keewano/core';
 
@@ -30,7 +32,9 @@ import {
   CONSENT_FILENAME,
   IDS_FILE_SIZE,
   IDS_FILENAME,
+  RETIRED_IDS_FILENAME,
   decodeConsentState,
+  decodeRetiredInstallIds,
   isAllZeroUuid,
   newUuid,
   uuidBytesToString,
@@ -50,6 +54,8 @@ const LADDER_KEYS = {
   LEGACY_USER_ID: 'keewano.userId',
   /** Consent-state file bytes, hex-encoded. */
   CONSENT: 'keewano.consent',
+  /** Retired-install-ids file bytes, hex-encoded; shared by every page of the site. */
+  RETIRED: 'keewano.retired',
 } as const;
 
 /**
@@ -151,6 +157,14 @@ class WebIdentityStorageAdapter implements StorageAdapter {
       });
       return;
     }
+    if (args.path === RETIRED_IDS_FILENAME) {
+      this.store.set({
+        key: LADDER_KEYS.RETIRED,
+        value: bytesToHex(args.bytes),
+        isValid: isConsentHex,
+      });
+      return;
+    }
     if (args.path !== IDS_FILENAME) {
       return this.fallback.writeFile(args);
     }
@@ -188,9 +202,43 @@ class WebIdentityStorageAdapter implements StorageAdapter {
     return stored === null ? null : decodeConsentState(hexToBytes(stored));
   }
 
+  /**
+   * The retired install ids every page of the site shares, read without
+   * awaiting anything: the sender resolves each batch through it as it
+   * ships, and a reset in another page has to be seen on the next batch.
+   */
+  readRetiredIdsSync(): RetiredInstallIds {
+    const stored = this.store.get(LADDER_KEYS.RETIRED);
+    const bytes = stored === null ? null : hexToBytes(stored);
+    return bytes === null ? new Map() : decodeRetiredInstallIds(bytes);
+  }
+
+  /**
+   * The identity pair as recorded, read without awaiting anything, for a
+   * page told by the `storage` event that another page rewrote it.
+   *
+   * @returns The recorded pair, or `null` when there is no usable record.
+   */
+  readRecordedIdentitySync(): UserIdentifiers | null {
+    const record = this.store.get(LADDER_KEYS.IDENTITY);
+    if (record === null) return null;
+    const separator = record.indexOf(RECORD_SEPARATOR);
+    if (separator === -1) return null;
+    const installId = parseStoredInstallId(record.substring(0, separator));
+    if (installId === null) return null;
+    return {
+      installId,
+      userId: parseStoredUuid(record.substring(separator + 1)) ?? new Uint8Array(UUID_SIZE),
+    };
+  }
+
   async readFile(args: ReadFileArgs): Promise<Uint8Array | null> {
     if (args.path === CONSENT_FILENAME) {
       const stored = this.store.get(LADDER_KEYS.CONSENT);
+      return stored === null ? null : hexToBytes(stored);
+    }
+    if (args.path === RETIRED_IDS_FILENAME) {
+      const stored = this.store.get(LADDER_KEYS.RETIRED);
       return stored === null ? null : hexToBytes(stored);
     }
     if (args.path !== IDS_FILENAME) {
@@ -249,6 +297,10 @@ class WebIdentityStorageAdapter implements StorageAdapter {
       this.store.delete(LADDER_KEYS.CONSENT);
       return;
     }
+    if (args.path === RETIRED_IDS_FILENAME) {
+      this.store.delete(LADDER_KEYS.RETIRED);
+      return;
+    }
     if (args.path !== IDS_FILENAME) {
       return this.fallback.deleteFile(args);
     }
@@ -269,7 +321,11 @@ class WebIdentityStorageAdapter implements StorageAdapter {
   }
 
   async fileSize(args: FileSizeArgs): Promise<number | null> {
-    if (args.path === CONSENT_FILENAME || args.path === IDS_FILENAME) {
+    if (
+      args.path === CONSENT_FILENAME ||
+      args.path === IDS_FILENAME ||
+      args.path === RETIRED_IDS_FILENAME
+    ) {
       const bytes = await this.readFile(args);
       return bytes === null ? null : bytes.length;
     }
